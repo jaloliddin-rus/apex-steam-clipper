@@ -1030,6 +1030,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Exported Clips Folder",
         "Folder where Apex Clipper saves your finished MP4 highlight clips.",
         "Where your extracted MP4 highlight clips and scan history cache are saved.\n\n"
+        "Each recording session gets its own subfolder (for example, 2026-12-17_14-30-12) inside this folder.\n\n"
         "Defaults to <recordings folder>\\auto_clips (or Videos\\ApexClipper if recordings are inside Program Files).\n\n"
         "Change this if you want your clips saved on a different drive.",
     ),
@@ -1731,6 +1732,7 @@ class MainWindow(QMainWindow):
         self._volume_save_timer.setInterval(500)
         self._volume_save_timer.timeout.connect(self._save_player_volume)
         self._clip_items: dict[str, QListWidgetItem] = {}
+        self._all_clip_entries: list[tuple[Path, int, float, str]] = []
         self._session_source_dir: str = cfg.recordings_dir
         self._discovered_sessions: list[SteamSession] = []
         self._last_scan_new_clips: int = 0
@@ -1932,6 +1934,18 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.clip_count_label, 1)
         top_row.addWidget(btn_refresh)
         l_lay.addLayout(top_row)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        lbl_sess_filter = QLabel("Session:")
+        lbl_sess_filter.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.cmb_clip_session = QComboBox()
+        self.cmb_clip_session.addItem("All Sessions (0)", "__all__")
+        self.cmb_clip_session.setEnabled(False)
+        self.cmb_clip_session.currentIndexChanged.connect(self._on_clip_session_filter_changed)
+        filter_row.addWidget(lbl_sess_filter)
+        filter_row.addWidget(self.cmb_clip_session, 1)
+        l_lay.addLayout(filter_row)
 
         self.clip_list = QListWidget()
         self.clip_list.setIconSize(QSize(112, 63))
@@ -3391,43 +3405,150 @@ class MainWindow(QMainWindow):
             )
 
     # ---------- Clip Gallery & Playback ----------
-    def refresh_clips(self, *, select_newest: bool = False) -> None:
-        self._flush_clip_durations()
-        self._thumb_epoch += 1
-        out_dir = Path(self.cfg.output_dir)
-        mp4_entries: list[tuple[Path, int, float]] = []
-        if out_dir.is_dir():
-            try:
-                for p in out_dir.glob("*.mp4"):
-                    if p.name.startswith(".") or is_reparse_point(p):
+    def _thumbs_dir(self) -> Path:
+        return Path(self.cfg.output_dir) / ".thumbs"
+
+    def _clip_session_key(self, mp4_path: Path) -> str:
+        try:
+            out_root = Path(self.cfg.output_dir).resolve()
+            rel = mp4_path.resolve().relative_to(out_root)
+            if len(rel.parts) == 2:
+                return rel.parts[0]
+        except (OSError, ValueError):
+            pass
+        return ""
+
+    def _is_clip_in_output_tree(self, mp4_path: Path) -> bool:
+        if mp4_path.suffix.lower() != ".mp4" or is_reparse_point(mp4_path):
+            return False
+        try:
+            out_dir = Path(self.cfg.output_dir)
+            if is_reparse_point(out_dir):
+                return False
+            out_root = out_dir.resolve()
+            resolved = mp4_path.resolve()
+            rel = resolved.relative_to(out_root)
+        except (OSError, ValueError):
+            return False
+        if len(rel.parts) == 1:
+            return not rel.parts[0].startswith(".")
+        if len(rel.parts) == 2:
+            if rel.parts[0].startswith(".") or rel.parts[1].startswith("."):
+                return False
+            if is_reparse_point(mp4_path.parent):
+                return False
+            return True
+        return False
+
+    def _clip_cache_key(self, mp4_path: Path, session_key: str | None = None) -> str:
+        sk = self._clip_session_key(mp4_path) if session_key is None else session_key
+        return f"{sk}/{mp4_path.name}" if sk else mp4_path.name
+
+    def _clip_thumb_path(self, mp4_path: Path, session_key: str | None = None) -> Path:
+        sk = self._clip_session_key(mp4_path) if session_key is None else session_key
+        fname = f"{sk}__{mp4_path.stem}.jpg" if sk else f"{mp4_path.stem}.jpg"
+        return self._thumbs_dir() / fname
+
+    def _scan_output_clips(self, out_dir: Path) -> list[tuple[Path, int, float, str]]:
+        entries: list[tuple[Path, int, float, str]] = []
+        if not out_dir.is_dir() or is_reparse_point(out_dir):
+            return entries
+        try:
+            with os.scandir(out_dir) as top_it:
+                for entry in top_it:
+                    if entry.name.startswith("."):
+                        continue
+                    ep = Path(entry.path)
+                    if is_reparse_point(ep):
                         continue
                     try:
-                        st = p.stat()
+                        if entry.is_file(follow_symlinks=False):
+                            if not entry.name.lower().endswith(".mp4"):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            entries.append((ep, st.st_size, st.st_mtime, ""))
+                        elif entry.is_dir(follow_symlinks=False):
+                            try:
+                                with os.scandir(ep) as sub_it:
+                                    for sub in sub_it:
+                                        if sub.name.startswith(".") or not sub.name.lower().endswith(".mp4"):
+                                            continue
+                                        sp = Path(sub.path)
+                                        if is_reparse_point(sp):
+                                            continue
+                                        try:
+                                            if sub.is_file(follow_symlinks=False):
+                                                st = sub.stat(follow_symlinks=False)
+                                                entries.append((sp, st.st_size, st.st_mtime, entry.name))
+                                        except OSError:
+                                            continue
+                            except OSError:
+                                continue
                     except OSError:
                         continue
-                    if p.is_file():
-                        mp4_entries.append((p, st.st_size, st.st_mtime))
-                mp4_entries.sort(key=lambda item: item[2], reverse=True)
-            except OSError as exc:
-                logger.warning("Failed listing clips in %s: %s", out_dir, exc)
-                mp4_entries = []
+            entries.sort(key=lambda item: item[2], reverse=True)
+        except OSError as exc:
+            logger.warning("Failed listing clips in %s: %s", out_dir, exc)
+            return []
+        return entries
+
+    def _active_clip_session_filter(self) -> str:
+        data = self.cmb_clip_session.currentData()
+        return "__all__" if data is None else str(data)
+
+    def _rebuild_clip_session_filter(self, *, reset_to_all: bool = False) -> str:
+        wanted = "__all__" if reset_to_all else self._active_clip_session_filter()
+        counts: dict[str, int] = {}
+        for _mp4, _sz, _mt, sk in self._all_clip_entries:
+            counts[sk] = counts.get(sk, 0) + 1
+        named_keys = sorted((k for k in counts if k != ""), reverse=True)
+        loose_count = counts.get("", 0)
+        total = len(self._all_clip_entries)
+
+        self.cmb_clip_session.blockSignals(True)
+        try:
+            self.cmb_clip_session.clear()
+            self.cmb_clip_session.addItem(f"All Sessions ({total})", "__all__")
+            for sk in named_keys:
+                self.cmb_clip_session.addItem(f"{sk} ({counts[sk]})", sk)
+            if loose_count > 0:
+                self.cmb_clip_session.addItem(f"Main Folder ({loose_count})", "")
+            idx = self.cmb_clip_session.findData(wanted)
+            self.cmb_clip_session.setCurrentIndex(idx if idx >= 0 else 0)
+            self.cmb_clip_session.setEnabled(total > 0)
+        finally:
+            self.cmb_clip_session.blockSignals(False)
+        return self._active_clip_session_filter()
+
+    def _on_clip_session_filter_changed(self, _index: int = -1) -> None:
+        self._populate_clip_list(select_newest=False)
+
+    def _populate_clip_list(self, *, select_newest: bool = False) -> None:
+        self._thumb_epoch += 1
+        active_filter = self._active_clip_session_filter()
+        if active_filter == "__all__":
+            visible_entries = self._all_clip_entries
+        else:
+            visible_entries = [item for item in self._all_clip_entries if item[3] == active_filter]
 
         prev_path = str(self._current_clip) if self._current_clip and not select_newest else None
         self.clip_list.clear()
         self._clip_items.clear()
 
-        self.clip_count_label.setText(f"Clips ({len(mp4_entries)})")
-        self.empty_panel.setVisible(len(mp4_entries) == 0)
-        self.clip_list.setVisible(len(mp4_entries) > 0)
+        total_all = len(self._all_clip_entries)
+        if active_filter == "__all__":
+            self.clip_count_label.setText(f"Clips ({len(visible_entries)})")
+        else:
+            self.clip_count_label.setText(f"Clips ({len(visible_entries)} of {total_all})")
+        self.empty_panel.setVisible(len(visible_entries) == 0)
+        self.clip_list.setVisible(len(visible_entries) > 0)
 
-        thumbs_dir = out_dir / ".thumbs"
-        self._clip_durations = self._load_clip_durations(thumbs_dir / "durations.json")
         to_generate: list[tuple[Path, Path, bool]] = []
-
         selected_row = 0
-        for idx, (mp4, size_bytes, mtime) in enumerate(mp4_entries):
-            thumb_p = thumbs_dir / f"{mp4.stem}.jpg"
-            duration = self._clip_durations.get(mp4.name)
+        for idx, (mp4, size_bytes, mtime, session_key) in enumerate(visible_entries):
+            thumb_p = self._clip_thumb_path(mp4, session_key)
+            cache_key = self._clip_cache_key(mp4, session_key)
+            duration = self._clip_durations.get(cache_key)
             item = QListWidgetItem(_format_clip_label(mp4, duration, size_bytes=size_bytes, mtime=mtime))
             item.setData(Qt.ItemDataRole.UserRole, str(mp4))
             has_thumb = _is_cached_thumbnail(thumb_p)
@@ -3440,7 +3561,7 @@ class MainWindow(QMainWindow):
             if prev_path and str(mp4) == prev_path:
                 selected_row = idx
 
-        if mp4_entries:
+        if visible_entries:
             self._suppress_autoplay = True
             try:
                 self.clip_list.setCurrentRow(selected_row)
@@ -3456,6 +3577,15 @@ class MainWindow(QMainWindow):
 
         if to_generate:
             self._enqueue_thumbs(to_generate)
+
+    def refresh_clips(self, *, select_newest: bool = False) -> None:
+        self._flush_clip_durations()
+        out_dir = Path(self.cfg.output_dir)
+        self._all_clip_entries = self._scan_output_clips(out_dir)
+        thumbs_dir = self._thumbs_dir()
+        self._clip_durations = self._load_clip_durations(thumbs_dir / "durations.json")
+        self._rebuild_clip_session_filter(reset_to_all=select_newest)
+        self._populate_clip_list(select_newest=select_newest)
 
     def _update_clip_actions_enabled(self) -> None:
         has_clip = self._current_clip is not None
@@ -3570,9 +3700,10 @@ class MainWindow(QMainWindow):
         p = Path(mp4_str)
         if not p.exists():
             return
+        cache_key = self._clip_cache_key(p)
         if math.isfinite(dur) and dur > 0:
-            self._clip_durations[p.name] = dur
-            self._schedule_clip_durations_save(p.parent / ".thumbs")
+            self._clip_durations[cache_key] = dur
+            self._schedule_clip_durations_save(self._thumbs_dir())
         elif not thumb_str:
             self._failed_thumb_keys.add(mp4_str)
         if item is not None:
@@ -3580,7 +3711,7 @@ class MainWindow(QMainWindow):
                 item.setIcon(QIcon(QPixmap(thumb_str)))
                 if self._current_clip == p:
                     self._sync_player_view()
-            item.setText(_format_clip_label(p, self._clip_durations.get(p.name)))
+            item.setText(_format_clip_label(p, self._clip_durations.get(cache_key)))
 
     def _on_clip_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
         if current is None:
@@ -3599,7 +3730,8 @@ class MainWindow(QMainWindow):
             self._update_clip_actions_enabled()
             return
         self._current_clip = p
-        self.now_playing_label.setText(p.name)
+        session_key = self._clip_session_key(p)
+        self.now_playing_label.setText(f"{session_key} / {p.name}" if session_key else p.name)
         self.player.setSource(QUrl.fromLocalFile(str(p)))
         self._sync_player_view()
         self._update_clip_actions_enabled()
@@ -3682,7 +3814,7 @@ class MainWindow(QMainWindow):
 
     def _reveal_current_clip(self) -> None:
         target = self._current_clip
-        if not target or not target.exists() or is_reparse_point(target):
+        if not target or not target.exists() or not self._is_clip_in_output_tree(target):
             return
         try:
             resolved = target.resolve()
@@ -3695,7 +3827,7 @@ class MainWindow(QMainWindow):
 
     def _open_external_player(self) -> None:
         target = self._current_clip
-        if not target or not target.exists() or is_reparse_point(target):
+        if not target or not target.exists() or not self._is_clip_in_output_tree(target):
             return
         try:
             resolved = target.resolve()
@@ -3722,7 +3854,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Delete Refused", "Refusing to delete a non-MP4 or symbolic link entry.")
             return
         try:
-            if not target.resolve().is_relative_to(out_root):
+            resolved_target = target.resolve()
+            if (
+                not resolved_target.is_relative_to(out_root)
+                or (resolved_target.parent != out_root and (resolved_target.parent.parent != out_root or is_reparse_point(target.parent)))
+            ):
                 QMessageBox.warning(self, "Delete Refused", "Clip is outside the configured Exported Clips Folder.")
                 return
         except OSError:
@@ -3739,7 +3875,12 @@ class MainWindow(QMainWindow):
 
         # Re-verify target after modal dialog pause
         try:
-            if is_reparse_point(target) or not target.resolve().is_relative_to(out_root):
+            resolved_target = target.resolve()
+            if (
+                is_reparse_point(target)
+                or not resolved_target.is_relative_to(out_root)
+                or (resolved_target.parent != out_root and (resolved_target.parent.parent != out_root or is_reparse_point(target.parent)))
+            ):
                 QMessageBox.warning(self, "Delete Refused", "Clip path changed or failed safety verification.")
                 return
         except OSError:
@@ -3752,7 +3893,7 @@ class MainWindow(QMainWindow):
             player_holds_target = False
             if src_local:
                 try:
-                    player_holds_target = Path(src_local).resolve() == target.resolve()
+                    player_holds_target = Path(src_local).resolve() == resolved_target
                 except OSError:
                     player_holds_target = False
             if self._current_clip == target or player_holds_target:
@@ -3762,8 +3903,10 @@ class MainWindow(QMainWindow):
                 if self._current_clip == target:
                     self._current_clip = None
 
-            thumb_dir = target.parent / ".thumbs"
-            thumb = thumb_dir / f"{target.stem}.jpg"
+            thumb_dir = self._thumbs_dir()
+            thumb = self._clip_thumb_path(target)
+            cache_key = self._clip_cache_key(target)
+            parent_dir = target.parent
             try:
                 moved = not target.exists()
                 for _ in range(10):
@@ -3785,9 +3928,21 @@ class MainWindow(QMainWindow):
                     and thumb.resolve().is_relative_to(out_root)
                 ):
                     thumb.unlink(missing_ok=True)
-                if target.name in self._clip_durations:
+                removed_dur = self._clip_durations.pop(cache_key, None)
+                if cache_key != target.name and target.name in self._clip_durations:
                     self._clip_durations.pop(target.name, None)
+                    removed_dur = True
+                if removed_dur is not None:
                     self._save_clip_durations(thumb_dir)
+                if (
+                    not is_reparse_point(parent_dir)
+                    and parent_dir.resolve() != out_root
+                    and parent_dir.resolve().parent == out_root
+                ):
+                    try:
+                        parent_dir.rmdir()
+                    except OSError:
+                        pass
             except OSError as exc:
                 QMessageBox.warning(self, "Delete Failed", str(exc))
             self.refresh_clips()
@@ -4547,20 +4702,28 @@ class MainWindow(QMainWindow):
         if not self._initial_ui_loaded:
             return
         p = Path(path_str)
-        if not p.is_file() or is_reparse_point(p):
+        if not p.is_file() or not self._is_clip_in_output_tree(p):
             self.refresh_clips()
             return
         key = str(p)
-        if key in self._clip_items:
-            return
         try:
             st = p.stat()
         except OSError:
             self.refresh_clips()
             return
-        thumbs_dir = p.parent / ".thumbs"
-        thumb_p = thumbs_dir / f"{p.stem}.jpg"
-        duration = self._clip_durations.get(p.name)
+        session_key = self._clip_session_key(p)
+        if not any(str(existing[0]) == key for existing in self._all_clip_entries):
+            self._all_clip_entries.insert(0, (p, st.st_size, st.st_mtime, session_key))
+        active_filter = self._rebuild_clip_session_filter(reset_to_all=False)
+        total_all = len(self._all_clip_entries)
+        if active_filter not in ("__all__", session_key):
+            self.clip_count_label.setText(f"Clips ({self.clip_list.count()} of {total_all})")
+            return
+        if key in self._clip_items:
+            return
+        thumb_p = self._clip_thumb_path(p, session_key)
+        cache_key = self._clip_cache_key(p, session_key)
+        duration = self._clip_durations.get(cache_key)
         item = QListWidgetItem(_format_clip_label(p, duration, size_bytes=st.st_size, mtime=st.st_mtime))
         item.setData(Qt.ItemDataRole.UserRole, key)
         has_thumb = _is_cached_thumbnail(thumb_p)
@@ -4568,8 +4731,11 @@ class MainWindow(QMainWindow):
             item.setIcon(QIcon(QPixmap(str(thumb_p))))
         self.clip_list.insertItem(0, item)
         self._clip_items[key] = item
-        total = self.clip_list.count()
-        self.clip_count_label.setText(f"Clips ({total})")
+        total_visible = self.clip_list.count()
+        if active_filter == "__all__":
+            self.clip_count_label.setText(f"Clips ({total_visible})")
+        else:
+            self.clip_count_label.setText(f"Clips ({total_visible} of {total_all})")
         self.empty_panel.setVisible(False)
         self.clip_list.setVisible(True)
         if self._current_clip is None:

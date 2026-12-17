@@ -1245,12 +1245,22 @@ def export_clip(
     cancel_event: threading.Event | None = None,
 ) -> Path | None:
     """Losslessly cut [start_sec, end_sec] from Steam .m4s chunks into an MP4 file."""
-    output_path = Path(output_path).resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
     total_chunks = len(session.video_chunks)
     if total_chunks == 0:
         raise ValueError(f"Session has no video chunks: {session.folder}")
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
+    raw_out = Path(output_path)
+    if raw_out.parent.exists() and is_reparse_point(raw_out.parent):
+        raise OSError(f"Refusing to export into a symlink or junction folder: {raw_out.parent}")
+    created_parent = not raw_out.parent.exists()
+    raw_out.parent.mkdir(parents=True, exist_ok=True)
+    if is_reparse_point(raw_out.parent):
+        raise OSError(f"Refusing to export into a symlink or junction folder: {raw_out.parent}")
+    if raw_out.exists() and is_reparse_point(raw_out):
+        raise OSError(f"Refusing to overwrite symlink or junction: {raw_out}")
+    output_path = raw_out.resolve()
 
     start_idx = session.chunk_index_for_time(start_sec, ceil_end=False)
     end_idx = session.chunk_index_for_time(end_sec, ceil_end=True)
@@ -1259,7 +1269,7 @@ def export_clip(
 
     selected = session.video_chunks[start_idx : end_idx + 1]
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    # Non-.mp4 temp suffix prevents output_dir.glob("*.mp4") from picking up in-progress exports on Windows
+    # Non-.mp4 temp suffix prevents clip scanning from picking up in-progress exports on Windows
     part_path = output_path.with_name(f".{output_path.stem}.{os.getpid()}.{threading.get_ident()}.part")
 
     try:
@@ -1324,6 +1334,11 @@ def export_clip(
             os.replace(part_path, output_path)
     finally:
         part_path.unlink(missing_ok=True)
+        if created_parent and not output_path.exists():
+            try:
+                output_path.parent.rmdir()
+            except OSError:
+                pass
 
     return output_path
 

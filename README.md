@@ -60,10 +60,10 @@ Validates your Steam recordings folder automatically (catching common subfolder 
 No Python installation is required for the standalone Windows download.
 
 1. **Download the release ZIP:**
-   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.1.0-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
+   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.1.1-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
 
 2. **Extract the entire ZIP folder:**
-   Right-click `ApexSteamClipper-v0.1.0-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
+   Right-click `ApexSteamClipper-v0.1.1-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
    - **Important:** Do not run `ApexClipper.exe` from inside the ZIP, and always keep the **`_internal`** folder right next to **`ApexClipper.exe`**.
 
 3. **Launch the app:**
@@ -75,7 +75,7 @@ No Python installation is required for the standalone Windows download.
 
 5. **Optional — Verify the download checksum (PowerShell):**
    ```powershell
-   Get-FileHash .\ApexSteamClipper-v0.1.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\ApexSteamClipper-v0.1.1-win64.zip -Algorithm SHA256
    ```
    Compare the printed hash with the value in `SHA256SUMS.txt` from the same GitHub Release.
 
@@ -103,7 +103,7 @@ No Python installation is required for the standalone Windows download.
   - `%APPDATA%\ApexClipper\apex_clipper.lock` — single-instance lock
   - `%APPDATA%\ApexClipper\logs\apex_clipper.log` (and `.1`–`.3`) — rotating troubleshooting logs
   - `%APPDATA%\ApexClipper\steam_backups\` — automatic Steam `localconfig.vdf` backups
-  - Inside your Exported Clips folder: exported `.mp4` clips, `.thumbs/` preview images and `durations.json`, and `.clipper_state.json` (stores only chunk progress and event timestamps/types — never opponent gamer tags)
+  - Inside your Exported Clips folder: per-session subfolders (for example, `2026-12-17_14-30-12/`) containing exported `.mp4` clips, plus `.thumbs/` preview images and `durations.json`, and `.clipper_state.json` in the main folder (stores only chunk progress and event timestamps/types — never opponent gamer tags)
   - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
 
 ---

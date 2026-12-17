@@ -9,7 +9,7 @@ import time
 from typing import Callable
 
 from apex_clipper.cache import SessionCache
-from apex_clipper.config import _clamp_float, _clamp_int, load_config
+from apex_clipper.config import _clamp_float, _clamp_int, is_reparse_point, load_config
 from apex_clipper.detector import APEX_FEED_ROI_NORM, ApexDetector, ClipWindow, merge_events
 from apex_clipper.steam import (
     APEX_APP_ID,
@@ -22,9 +22,38 @@ from apex_clipper.steam import (
 )
 
 
+_SESSION_FOLDER_TS_RE = re.compile(
+    r"^(?:bg|fg|clip)_\d+_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(.+))?$"
+)
+_BARE_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(.+))?$")
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
 def _fmt_ts(sec: float) -> str:
     m, s = divmod(int(round(sec)), 60)
     return f"{m:02d}m{s:02d}s"
+
+
+def session_output_folder_name(session: SteamSession) -> str:
+    """Return a readable, safe subfolder name inside output_dir for a recording session."""
+    sid = (session.session_id or "").strip()
+    m = _SESSION_FOLDER_TS_RE.match(sid) or _BARE_TS_RE.match(sid)
+    if m:
+        y, mo, d, hh, mm, ss, extra = m.groups()
+        base = f"{y}-{mo}-{d}_{hh}-{mm}-{ss}"
+        if extra:
+            clean_extra = re.sub(r"[^A-Za-z0-9_\-]", "_", extra).strip("._")
+            if clean_extra:
+                return f"{base}_{clean_extra}"
+        return base
+    cleaned = re.sub(r"[^A-Za-z0-9_\-]", "_", sid).strip("._")
+    if not cleaned or cleaned.lower() in _WIN_RESERVED_NAMES:
+        return "session"
+    return cleaned
 
 
 def _clip_filename(session: SteamSession, win: ClipWindow) -> str:
@@ -162,12 +191,17 @@ def scan_session(
             results.append((win, None))
             continue
 
-        out_path = output_dir / _clip_filename(session, win)
+        session_dir = output_dir / session_output_folder_name(session)
+        if session_dir.exists() and is_reparse_point(session_dir):
+            raise OSError(f"Refusing to export into a symlink or junction folder: {session_dir}")
+        out_path = session_dir / _clip_filename(session, win)
         exported = export_clip(session, win.start_sec, win.end_sec, out_path, cancel_event=stop_event)
         if exported is None:
             return None
         size_mb = exported.stat().st_size / (1024 * 1024)
-        print(f"  saved {exported.name} ({win.end_sec - win.start_sec:.1f}s, {size_mb:.1f} MB) | {ev_desc}")
+        print(
+            f"  saved {session_dir.name}/{exported.name} ({win.end_sec - win.start_sec:.1f}s, {size_mb:.1f} MB) | {ev_desc}"
+        )
         if on_clip_saved is not None:
             on_clip_saved(win, exported)
         results.append((win, exported))

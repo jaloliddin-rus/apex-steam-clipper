@@ -49,6 +49,8 @@ class DesktopScanTests(unittest.TestCase):
 
                     def save_clip(session, start, end, output, *, cancel_event):
                         self.assertFalse(cancel_event.is_set())
+                        self.assertEqual(output.parent, root / "2026-01-01_01-00-00")
+                        output.parent.mkdir(parents=True, exist_ok=True)
                         output.touch()
                         return output
 

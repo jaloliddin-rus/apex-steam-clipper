@@ -125,9 +125,19 @@ class SessionCache:
                     # Privacy: do not persist opponent gamer tags (ev.text) on disk
                     ev_list.append({"time_sec": round(ev.time_sec, 1), "kind": ev.kind})
             files = list(prev.clip_files) if prev and session.last_chunk_num > prev.last_chunk_num else []
+            try:
+                out_root = self.output_dir.resolve()
+            except OSError:
+                out_root = self.output_dir
             for p in clip_paths:
-                if p is not None and p.name not in files:
-                    files.append(p.name)
+                if p is None:
+                    continue
+                try:
+                    rel = p.resolve().relative_to(out_root).as_posix()
+                except (OSError, ValueError):
+                    rel = p.name
+                if rel not in files:
+                    files.append(rel)
 
             self._entries[session.session_id] = CachedSession(
                 session_id=session.session_id,
