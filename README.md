@@ -2,11 +2,21 @@
 
 A **100% local, offline Windows desktop app** (`ApexClipper.exe`) that watches your **Steam Game Recording** folder for **Apex Legends** and automatically saves lossless MP4 highlight clips whenever you get a **Knock**, **Re-Knock**, **Elimination**, or **Squad Wipe**.
 
-No accounts. No cloud uploads. No overlays. Zero impact on your in-game FPS.
+**Set it once, then never click anything again.** Leave Apex Clipper running in the system tray (or turn on **Start automatically with Windows**), play Apex normally, and your highlights are clipped automatically after your game closes — no hotkeys, no accounts, no cloud uploads, and zero impact on your in-game FPS.
+
+---
+
+## Video Walkthrough
+
+[![Watch Apex Steam Clipper 2-Minute Walkthrough on YouTube](docs/screenshots/video-thumbnail.png)](https://youtu.be/_itILBQqQdQ)
+
+**[Watch the full 2-minute 1080p60 walkthrough on YouTube](https://youtu.be/_itILBQqQdQ)** — covers guided setup, zero-click hands-free Auto-Watch, manual session scanning, lossless highlight playback, Dark/Light themes, and safe Steam Game Recording configuration.
 
 ---
 
 ## Highlights
+
+- **Truly Hands-Free (Zero Clicks Required):** As long as Apex Clipper is open (or running quietly in the Windows system tray with **Start automatically with Windows**), you never need to press a clip hotkey or click a button. Auto-Watch detects finished Apex Legends recordings, exports your highlight MP4s, and pops up a Windows notification automatically. *(Manual one-click scanning is also available anytime in the **Sessions** tab.)*
 
 - **100% Local & Offline:** Zero accounts, zero analytics, zero crash-upload telemetry, ONNX Runtime telemetry explicitly disabled, and zero outbound network connections.
 - **0% In-Game FPS Impact:** Auto-Watch waits **3 minutes (180 seconds)** with no active Steam recordings across *all* games before scanning. If you launch Apex or any other game mid-scan, it pauses immediately and finishes later.
@@ -75,8 +85,8 @@ No Python installation is required for the standalone Windows download.
    - **Important Apex Legends audio tip:** Under **Record audio from**, choose **All system audio**. Steam's default **Game audio only** option can miss Apex Legends game sound.
    - **Troubleshooting missing audio after PC sleep:** If Steam stops capturing system audio after your PC wakes from sleep, unplug and replug your USB headset/audio device or restart Windows, then start a new recording.
 
-7. **Play Apex Legends:**
-   Leave Apex Clipper open (or minimized to the Windows system tray near the clock). Three minutes after your game closes, Auto-Watch scans your new Apex session automatically and notifies you when fresh highlight clips are ready.
+7. **Play Apex Legends (hands-free):**
+   Leave Apex Clipper open (or enable **Start automatically with Windows** in **Settings** so it launches quietly in the Windows system tray near the clock before you play). You never have to press a hotkey or click anything — three minutes after your game closes, Auto-Watch scans your new Apex session automatically, exports your lossless highlight clips, and pops up a Windows notification when they are ready.
 
 ---
 
