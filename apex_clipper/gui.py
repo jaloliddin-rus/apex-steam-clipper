@@ -1,0 +1,4611 @@
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import replace
+from datetime import datetime
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import sys
+import tempfile
+import threading
+import time
+
+from PySide6.QtCore import QEvent, QEventLoop, QFile, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QStyle,
+    QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from apex_clipper.cache import SessionCache
+from apex_clipper.config import (
+    AppConfig,
+    apply_hardware_defaults_to_config,
+    asset_path,
+    default_output_dir,
+    default_recordings_dir,
+    is_autostart_enabled,
+    is_reparse_point,
+    is_unc_or_device_path,
+    save_config,
+    set_autostart_enabled,
+)
+from apex_clipper.hardware import clear_hardware_cache, detect_hardware, recommend_app_defaults, recommend_auto_decode_workers
+from apex_clipper.steam import (
+    FolderValidationResult,
+    SteamSession,
+    detect_video_devices,
+    discover_sessions_in_path,
+    extract_thumbnail,
+    probe_duration_sec,
+    terminate_active_ffmpeg,
+    validate_recordings_folder,
+)
+from apex_clipper.steam_config import (
+    AUDIO_GAME_ONLY,
+    AUDIO_OPTIONS,
+    EXPORT_CODEC_DEFAULT,
+    EXPORT_CODEC_OPTIONS,
+    MAX_FPS_OPTIONS,
+    MIN_BACKGROUND_MINUTES,
+    MODE_BACKGROUND,
+    MODE_LABELS,
+    MODE_MANUAL,
+    MODE_OFF,
+    QUALITY_PRESETS,
+    SteamAccount,
+    SteamGameRecordingSettings,
+    SteamRunningError,
+    VIDEO_MAX_HEIGHTS,
+    VdfParseError,
+    check_steam_write_ready,
+    is_steam_running,
+    list_steam_accounts,
+    read_game_recording_settings,
+    recommend_steam_recording_settings,
+    write_game_recording_settings,
+)
+from apex_clipper.worker import WatcherWorker
+
+logger = logging.getLogger("apex_clipper")
+_CHECK_ICON_PATH = asset_path("check_white.png")
+_CHECK_ICON_RULE = f'image: url("{_CHECK_ICON_PATH.as_posix()}");' if _CHECK_ICON_PATH.exists() else ""
+
+DARK_STYLESHEET = """
+QMainWindow, QDialog, QWidget {
+    background-color: #121418;
+    color: #e8edf5;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QFrame#HeaderBar {
+    background-color: #181b22;
+    border-bottom: 1px solid #262b36;
+}
+QFrame#HeaderBar QLabel {
+    background-color: transparent;
+}
+QTabWidget::pane {
+    border: none;
+    background-color: #121418;
+}
+QTabBar::tab {
+    background-color: #181b22;
+    color: #94a3b8;
+    padding: 9px 20px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    color: #f8fafc;
+    border-bottom: 2px solid #e63946;
+}
+QTabBar::tab:hover:!selected {
+    color: #cbd5e1;
+}
+QListWidget, QTableWidget {
+    background-color: #161920;
+    border: 1px solid #252a34;
+    border-radius: 8px;
+    outline: none;
+    gridline-color: #222733;
+}
+QHeaderView::section {
+    background-color: #1b1f28;
+    color: #94a3b8;
+    border: none;
+    border-bottom: 1px solid #262b36;
+    padding: 7px 10px;
+    font-weight: 600;
+}
+QTableWidget::item {
+    padding: 6px 8px;
+}
+QTableWidget::item:selected {
+    background-color: #262c3a;
+    color: #f8fafc;
+}
+QListWidget::item {
+    background-color: #1b1f28;
+    color: #e8edf5;
+    border: 1px solid #252a34;
+    border-radius: 6px;
+    padding: 8px;
+    margin: 3px 2px;
+}
+QListWidget::item:selected,
+QListWidget::item:selected:active,
+QListWidget::item:selected:!active {
+    background-color: #272d3b;
+    color: #f8fafc;
+    border: 1px solid #e63946;
+}
+QListWidget::item:hover:!selected {
+    background-color: #202530;
+}
+QPushButton {
+    background-color: #232834;
+    color: #e8edf5;
+    border: 1px solid #313847;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 600;
+}
+QPushButton:hover:enabled {
+    background-color: #2d3444;
+    border-color: #444e63;
+}
+QPushButton:pressed:enabled {
+    background-color: #1d222c;
+}
+QPushButton:disabled {
+    background-color: #1a1d24;
+    color: #525c70;
+    border-color: #232732;
+}
+QPushButton#PrimaryBtn {
+    background-color: #e63946;
+    border-color: #e63946;
+    color: #ffffff;
+}
+QPushButton#PrimaryBtn:hover:enabled {
+    background-color: #f04854;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #3b2329;
+    border-color: #472830;
+    color: #7c686d;
+}
+QPushButton#SteamApplyBtn {
+    background-color: #2563eb;
+    border-color: #2563eb;
+    color: #ffffff;
+}
+QPushButton#SteamApplyBtn:hover:enabled {
+    background-color: #3b82f6;
+}
+QPushButton#SteamApplyBtn:disabled {
+    background-color: #1e293b;
+    border-color: #283548;
+    color: #64748b;
+}
+QLabel#SettingsStatus {
+    color: #22c55e;
+    font-weight: 600;
+}
+QPushButton#DangerBtn {
+    background-color: #3a1d22;
+    border-color: #7f2933;
+    color: #fca5a5;
+}
+QPushButton#DangerBtn:hover:enabled {
+    background-color: #52232b;
+}
+QPushButton#DangerBtn:disabled {
+    background-color: #26181b;
+    border-color: #3d2227;
+    color: #6f555a;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background-color: #1b1f28;
+    border: 1px solid #2d3444;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #f1f5f9;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border-color: #3b82f6;
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+    background-color: #14171d;
+    border-color: #222631;
+    color: #5a657a;
+}
+QComboBox QAbstractItemView {
+    background-color: #1b1f28;
+    color: #f1f5f9;
+    selection-background-color: #2d3444;
+    border: 1px solid #313847;
+}
+QProgressBar {
+    background-color: #232834;
+    border: none;
+    border-radius: 4px;
+    height: 8px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #e63946;
+    border-radius: 4px;
+}
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #2b3140;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #e63946;
+    width: 13px;
+    height: 13px;
+    margin: -4px 0;
+    border-radius: 6px;
+}
+QSlider::sub-page:horizontal {
+    background: #e63946;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled {
+    background: #475569;
+}
+QCheckBox {
+    spacing: 8px;
+    padding: 4px 0;
+}
+QCheckBox:disabled {
+    color: #5a657a;
+}
+QCheckBox::indicator, QTableWidget::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #475569;
+    border-radius: 3px;
+    background-color: #1b1f28;
+}
+QCheckBox::indicator:checked, QTableWidget::indicator:checked {
+    background-color: #e63946;
+    border-color: #e63946;
+    __CHECK_ICON__
+}
+QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {
+    background-color: #14171d;
+    border-color: #2c3342;
+}
+QCheckBox::indicator:checked:disabled, QTableWidget::indicator:checked:disabled {
+    background-color: #475569;
+    border-color: #475569;
+    __CHECK_ICON__
+}
+QToolButton#InfoBtn {
+    background-color: #202530;
+    color: #94a3b8;
+    border: 1px solid #313847;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    padding: 0px;
+}
+QToolButton#InfoBtn:hover {
+    background-color: #2d3444;
+    border-color: #e63946;
+    color: #f8fafc;
+}
+QToolTip {
+    background-color: #1f2430;
+    color: #f1f5f9;
+    border: 1px solid #3c4559;
+    border-radius: 5px;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+QFrame#StepBar {
+    background-color: #161920;
+    border: 1px solid #252a34;
+    border-radius: 8px;
+}
+QLabel#StepPill {
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#StepPill[stepState="done"] {
+    background-color: #142c22;
+    border: 1px solid #22c55e;
+    color: #86efac;
+}
+QLabel#StepPill[stepState="active"] {
+    background-color: #3a1a20;
+    border: 1px solid #e63946;
+    color: #ffffff;
+}
+QLabel#StepPill[stepState="pending"] {
+    background-color: #1b1f28;
+    border: 1px solid #282e3b;
+    color: #64748b;
+}
+QLabel#StepArrow {
+    color: #475569;
+    font-weight: 700;
+}
+QPushButton#SuccessBtn {
+    background-color: #15803d;
+    border-color: #22c55e;
+    color: #ffffff;
+}
+QPushButton#SuccessBtn:hover:enabled {
+    background-color: #16a34a;
+}
+QPushButton#WatchToggleOn {
+    background-color: #152b22;
+    border-color: #22c55e;
+    color: #86efac;
+}
+QPushButton#WatchToggleOn:hover:enabled {
+    background-color: #1c3a2d;
+}
+QPushButton#WatchToggleOff {
+    background-color: #232834;
+    border-color: #475569;
+    color: #94a3b8;
+}
+QPushButton#WatchToggleOff:hover:enabled {
+    background-color: #2d3444;
+}
+QScrollArea#SettingsScroll {
+    border: none;
+    background-color: transparent;
+}
+QPushButton#StepControlBtn {
+    background-color: #30394a;
+    color: #ffffff;
+    border: 1px solid #59677f;
+    border-radius: 6px;
+    padding: 0px;
+    font-size: 17px;
+    font-weight: 700;
+}
+QPushButton#StepControlBtn:hover:enabled {
+    background-color: #3b465b;
+    border-color: #3b82f6;
+}
+QPushButton#StepControlBtn:disabled {
+    background-color: #1a1d24;
+    color: #475569;
+    border-color: #262b36;
+}
+QScrollBar:vertical {
+    background: #1b1f28;
+    width: 12px;
+    margin: 2px;
+    border: none;
+}
+QScrollBar::handle:vertical {
+    background: #4b5568;
+    min-height: 28px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #718096;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    border: none;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QFrame#SetupCard, QFrame#SteamCard {
+    background-color: #161920;
+    border: 1px solid #262c38;
+    border-radius: 8px;
+}
+QWidget#FieldWrap,
+QFrame#SetupCard QLabel,
+QFrame#SetupCard QCheckBox,
+QFrame#SteamCard QLabel,
+QFrame#SteamCard QCheckBox {
+    background-color: transparent;
+}
+QFrame#ValidationBox {
+    border-radius: 8px;
+    border: 1px solid #2d3444;
+    background-color: #181c24;
+}
+QFrame#ValidationBox[valState="valid"] {
+    background-color: #13281e;
+    border: 1px solid #22c55e;
+}
+QFrame#ValidationBox[valState="info"] {
+    background-color: #142234;
+    border: 1px solid #38bdf8;
+}
+QFrame#ValidationBox[valState="warn"] {
+    background-color: #2b2212;
+    border: 1px solid #f59e0b;
+}
+QFrame#ValidationBox[valState="error"] {
+    background-color: #2e171b;
+    border: 1px solid #ef4444;
+}
+QFrame#SteamBanner {
+    background-color: #2b2112;
+    border-bottom: 1px solid #854d0e;
+}
+QLabel#SteamStatusBadge {
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#SteamStatusBadge[steamState="ok"] {
+    background-color: #142c22;
+    border: 1px solid #22c55e;
+    color: #86efac;
+}
+QLabel#SteamStatusBadge[steamState="warn"] {
+    background-color: #2b2212;
+    border: 1px solid #f59e0b;
+    color: #fcd34d;
+}
+QLabel#SteamStatusBadge[steamState="off"] {
+    background-color: #2e171b;
+    border: 1px solid #ef4444;
+    color: #fca5a5;
+}
+QLabel#SteamStatusBadge[steamState="unknown"] {
+    background-color: #1b1f28;
+    border: 1px solid #313847;
+    color: #94a3b8;
+}
+QLabel#SteamGateLabel {
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#SteamGateLabel[gateState="locked"] {
+    background-color: #2b2212;
+    border: 1px solid #b45309;
+    color: #fde68a;
+}
+QLabel#SteamGateLabel[gateState="ready"] {
+    background-color: #142c22;
+    border: 1px solid #15803d;
+    color: #86efac;
+}
+QLabel#SteamGateLabel[gateState="unavailable"] {
+    background-color: #1b1f28;
+    border: 1px solid #313847;
+    color: #94a3b8;
+}
+QLabel#MutedHint {
+    color: #94a3b8;
+    font-size: 11px;
+    background: transparent;
+}
+QPushButton#AdvancedToggleBtn {
+    background-color: #181c24;
+    color: #cbd5e1;
+    border: 1px dashed #313847;
+    border-radius: 6px;
+    padding: 7px 12px;
+    text-align: left;
+    font-weight: 600;
+}
+QPushButton#AdvancedToggleBtn:hover {
+    background-color: #1f2530;
+    border-color: #4b5568;
+    color: #f8fafc;
+}
+QFrame#AdvancedDrawer {
+    background-color: #14171e;
+    border: 1px solid #252b37;
+    border-radius: 8px;
+}
+QFrame#AdvancedDrawer QLabel,
+QFrame#AdvancedDrawer QCheckBox {
+    background-color: transparent;
+}
+""".replace("__CHECK_ICON__", _CHECK_ICON_RULE)
+
+LIGHT_STYLESHEET = """
+QMainWindow, QDialog, QWidget {
+    background-color: #f5f6f8;
+    color: #1f2937;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QFrame#HeaderBar {
+    background-color: #ffffff;
+    border-bottom: 1px solid #d9dee7;
+}
+QFrame#HeaderBar QLabel {
+    background-color: transparent;
+}
+QTabWidget::pane {
+    border: none;
+    background-color: #f5f6f8;
+}
+QTabBar::tab {
+    background-color: #ffffff;
+    color: #64748b;
+    padding: 9px 20px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    color: #111827;
+    border-bottom: 2px solid #e63946;
+}
+QTabBar::tab:hover:!selected {
+    color: #334155;
+}
+QListWidget, QTableWidget {
+    background-color: #ffffff;
+    border: 1px solid #d9dee7;
+    border-radius: 8px;
+    outline: none;
+    gridline-color: #e5e7eb;
+}
+QHeaderView::section {
+    background-color: #f0f2f5;
+    color: #475569;
+    border: none;
+    border-bottom: 1px solid #d9dee7;
+    padding: 7px 10px;
+    font-weight: 600;
+}
+QTableWidget::item {
+    padding: 6px 8px;
+}
+QTableWidget::item:selected,
+QTableWidget::item:selected:active,
+QTableWidget::item:selected:!active {
+    background-color: #e5eaf2;
+    color: #111827;
+}
+QListWidget::item {
+    background-color: #f8f9fb;
+    color: #1f2937;
+    border: 1px solid #e1e5eb;
+    border-radius: 6px;
+    padding: 8px;
+    margin: 3px 2px;
+}
+QListWidget::item:selected,
+QListWidget::item:selected:active,
+QListWidget::item:selected:!active {
+    background-color: #fff1f2;
+    color: #111827;
+    border: 1px solid #e63946;
+}
+QListWidget::item:hover:!selected {
+    background-color: #eef1f5;
+}
+QPushButton {
+    background-color: #eef0f4;
+    color: #1f2937;
+    border: 1px solid #cbd2dc;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 600;
+}
+QPushButton:hover:enabled {
+    background-color: #e2e6ed;
+    border-color: #aab4c2;
+}
+QPushButton:pressed:enabled {
+    background-color: #d7dce5;
+}
+QPushButton:disabled {
+    background-color: #f1f2f4;
+    color: #9aa3b1;
+    border-color: #e1e4e9;
+}
+QPushButton#PrimaryBtn {
+    background-color: #e63946;
+    border-color: #e63946;
+    color: #ffffff;
+}
+QPushButton#PrimaryBtn:hover:enabled {
+    background-color: #f04854;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #f5c5c9;
+    border-color: #f1c0c4;
+    color: #ffffff;
+}
+QPushButton#SteamApplyBtn {
+    background-color: #2563eb;
+    border-color: #2563eb;
+    color: #ffffff;
+}
+QPushButton#SteamApplyBtn:hover:enabled {
+    background-color: #1d4ed8;
+}
+QPushButton#SteamApplyBtn:disabled {
+    background-color: #cbd5e1;
+    border-color: #cbd5e1;
+    color: #64748b;
+}
+QLabel#SettingsStatus {
+    color: #15803d;
+    font-weight: 600;
+}
+QPushButton#DangerBtn {
+    background-color: #fff1f2;
+    border-color: #e7a5ab;
+    color: #a61b29;
+}
+QPushButton#DangerBtn:hover:enabled {
+    background-color: #ffe0e3;
+}
+QPushButton#DangerBtn:disabled {
+    background-color: #f8f1f2;
+    border-color: #e5d2d4;
+    color: #b49a9d;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background-color: #ffffff;
+    border: 1px solid #cbd2dc;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #1f2937;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border-color: #2563eb;
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+    background-color: #eef0f4;
+    border-color: #dce1e8;
+    color: #94a3b8;
+}
+QComboBox QAbstractItemView {
+    background-color: #ffffff;
+    color: #1f2937;
+    selection-background-color: #e5eaf2;
+    border: 1px solid #cbd2dc;
+}
+QProgressBar {
+    background-color: #e6e9ef;
+    border: none;
+    border-radius: 4px;
+    height: 8px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #e63946;
+    border-radius: 4px;
+}
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #d5dae3;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #e63946;
+    width: 13px;
+    height: 13px;
+    margin: -4px 0;
+    border-radius: 6px;
+}
+QSlider::sub-page:horizontal {
+    background: #e63946;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled {
+    background: #94a3b8;
+}
+QCheckBox {
+    spacing: 8px;
+    padding: 4px 0;
+}
+QCheckBox:disabled {
+    color: #94a3b8;
+}
+QCheckBox::indicator, QTableWidget::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #94a3b8;
+    border-radius: 3px;
+    background-color: #ffffff;
+}
+QCheckBox::indicator:checked, QTableWidget::indicator:checked {
+    background-color: #e63946;
+    border-color: #e63946;
+    __CHECK_ICON__
+}
+QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {
+    background-color: #eef0f4;
+    border-color: #cbd5e1;
+}
+QCheckBox::indicator:checked:disabled, QTableWidget::indicator:checked:disabled {
+    background-color: #9ca3af;
+    border-color: #9ca3af;
+    __CHECK_ICON__
+}
+QToolButton#InfoBtn {
+    background-color: #eef1f5;
+    color: #475569;
+    border: 1px solid #cbd2dc;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    padding: 0px;
+}
+QToolButton#InfoBtn:hover {
+    background-color: #e1e6ee;
+    border-color: #e63946;
+    color: #111827;
+}
+QToolTip {
+    background-color: #ffffff;
+    color: #1f2937;
+    border: 1px solid #cbd2dc;
+    border-radius: 5px;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+QFrame#StepBar {
+    background-color: #ffffff;
+    border: 1px solid #d9dee7;
+    border-radius: 8px;
+}
+QLabel#StepPill {
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#StepPill[stepState="done"] {
+    background-color: #e8f7ed;
+    border: 1px solid #22a653;
+    color: #176b36;
+}
+QLabel#StepPill[stepState="active"] {
+    background-color: #fff0f1;
+    border: 1px solid #e63946;
+    color: #9f1d29;
+}
+QLabel#StepPill[stepState="pending"] {
+    background-color: #f1f3f6;
+    border: 1px solid #d9dee7;
+    color: #64748b;
+}
+QLabel#StepArrow {
+    color: #64748b;
+    font-weight: 700;
+}
+QPushButton#SuccessBtn {
+    background-color: #16803c;
+    border-color: #16803c;
+    color: #ffffff;
+}
+QPushButton#SuccessBtn:hover:enabled {
+    background-color: #199447;
+}
+QPushButton#WatchToggleOn {
+    background-color: #e8f7ed;
+    border-color: #86c99b;
+    color: #176b36;
+}
+QPushButton#WatchToggleOn:hover:enabled {
+    background-color: #d7f0e0;
+}
+QPushButton#WatchToggleOff {
+    background-color: #eef0f4;
+    border-color: #cbd2dc;
+    color: #475569;
+}
+QPushButton#WatchToggleOff:hover:enabled {
+    background-color: #e2e6ed;
+}
+QScrollArea#SettingsScroll {
+    border: none;
+    background-color: transparent;
+}
+QPushButton#StepControlBtn {
+    background-color: #ffffff;
+    color: #1f2937;
+    border: 1px solid #aeb8c6;
+    border-radius: 6px;
+    padding: 0px;
+    font-size: 17px;
+    font-weight: 700;
+}
+QPushButton#StepControlBtn:hover:enabled {
+    background-color: #eef1f5;
+    border-color: #2563eb;
+}
+QPushButton#StepControlBtn:disabled {
+    background-color: #f1f2f4;
+    color: #9aa3b1;
+    border-color: #dce1e8;
+}
+QScrollBar:vertical {
+    background: #edf0f4;
+    width: 12px;
+    margin: 2px;
+    border: none;
+}
+QScrollBar::handle:vertical {
+    background: #aab4c2;
+    min-height: 28px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #778499;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    border: none;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QFrame#SetupCard, QFrame#SteamCard {
+    background-color: #ffffff;
+    border: 1px solid #d9dee7;
+    border-radius: 8px;
+}
+QWidget#FieldWrap,
+QFrame#SetupCard QLabel,
+QFrame#SetupCard QCheckBox,
+QFrame#SteamCard QLabel,
+QFrame#SteamCard QCheckBox {
+    background-color: transparent;
+}
+QFrame#ValidationBox {
+    border-radius: 8px;
+    border: 1px solid #cbd2dc;
+    background-color: #ffffff;
+}
+QFrame#ValidationBox[valState="valid"] {
+    background-color: #e8f7ed;
+    border: 1px solid #22a653;
+}
+QFrame#ValidationBox[valState="info"] {
+    background-color: #e8f3fe;
+    border: 1px solid #0284c7;
+}
+QFrame#ValidationBox[valState="warn"] {
+    background-color: #fef6e4;
+    border: 1px solid #d97706;
+}
+QFrame#ValidationBox[valState="error"] {
+    background-color: #fdecec;
+    border: 1px solid #dc2626;
+}
+QFrame#SteamBanner {
+    background-color: #fef6e4;
+    border-bottom: 1px solid #e6b85c;
+}
+QLabel#SteamStatusBadge {
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#SteamStatusBadge[steamState="ok"] {
+    background-color: #e8f7ed;
+    border: 1px solid #22a653;
+    color: #176b36;
+}
+QLabel#SteamStatusBadge[steamState="warn"] {
+    background-color: #fef6e4;
+    border: 1px solid #d97706;
+    color: #92400e;
+}
+QLabel#SteamStatusBadge[steamState="off"] {
+    background-color: #fdecec;
+    border: 1px solid #dc2626;
+    color: #991b1b;
+}
+QLabel#SteamStatusBadge[steamState="unknown"] {
+    background-color: #eef1f5;
+    border: 1px solid #cbd2dc;
+    color: #475569;
+}
+QLabel#SteamGateLabel {
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#SteamGateLabel[gateState="locked"] {
+    background-color: #fef6e4;
+    border: 1px solid #d97706;
+    color: #92400e;
+}
+QLabel#SteamGateLabel[gateState="ready"] {
+    background-color: #e8f7ed;
+    border: 1px solid #22a653;
+    color: #176b36;
+}
+QLabel#SteamGateLabel[gateState="unavailable"] {
+    background-color: #eef1f5;
+    border: 1px solid #cbd2dc;
+    color: #475569;
+}
+QLabel#MutedHint {
+    color: #64748b;
+    font-size: 11px;
+    background: transparent;
+}
+QPushButton#AdvancedToggleBtn {
+    background-color: #f8f9fb;
+    color: #334155;
+    border: 1px dashed #cbd2dc;
+    border-radius: 6px;
+    padding: 7px 12px;
+    text-align: left;
+    font-weight: 600;
+}
+QPushButton#AdvancedToggleBtn:hover {
+    background-color: #eef1f5;
+    border-color: #94a3b8;
+    color: #111827;
+}
+QFrame#AdvancedDrawer {
+    background-color: #f8f9fb;
+    border: 1px solid #d9dee7;
+    border-radius: 8px;
+}
+QFrame#AdvancedDrawer QLabel,
+QFrame#AdvancedDrawer QCheckBox {
+    background-color: transparent;
+}
+""".replace("__CHECK_ICON__", _CHECK_ICON_RULE)
+
+SETTING_INFO: dict[str, tuple[str, str, str]] = {
+    "recordings_dir": (
+        "Steam Recordings Folder",
+        "Folder where Steam saves Game Recording files.",
+        "The folder where Steam stores its background recordings and clips "
+        "(set in Steam -> Settings -> Game Recording).\n\n"
+        "Auto-detected from your active Steam account's configuration.\n\n"
+        "Change this if you moved Steam Game Recording to another drive or folder.",
+    ),
+    "output_dir": (
+        "Exported Clips Folder",
+        "Folder where Apex Clipper saves your finished MP4 highlight clips.",
+        "Where your extracted MP4 highlight clips and scan history cache are saved.\n\n"
+        "Defaults to <recordings folder>\\auto_clips (or Videos\\ApexClipper if recordings are inside Program Files).\n\n"
+        "Change this if you want your clips saved on a different drive.",
+    ),
+    "speed_mode": (
+        "Scan Speed Mode",
+        "Choose between full accuracy or ultra-fast keyframe scanning.",
+        "Controls how closely Apex Clipper checks your recordings.\n\n"
+        "Automatically chosen based on your PC's GPU and CPU (Accurate on GPUs / multi-core PCs, "
+        "Turbo on low-spec CPU-only laptops).\n\n"
+        "- Accurate: Uses GPU decoding + visual template matching. Best detection accuracy.\n"
+        "- Turbo: Checks only 3-second video keyframes (~4x faster), great for skimming very "
+        "long recordings or low-spec PCs, but can miss brief single knocks.",
+    ),
+    "decode_device": (
+        "Processing Hardware",
+        "Pick which GPU or CPU decodes video frames during scanning.",
+        "Selects which graphics card (GPU) or processor (CPU) decodes video frames while scanning.\n\n"
+        "Automatically selected for your PC (uses your dedicated GPU via Direct3D 11, with automatic CPU fallback).\n\n"
+        "Change this only if you want to force a specific GPU, use your CPU, or troubleshoot a driver issue.",
+    ),
+    "decode_workers": (
+        "Parallel Decode Workers",
+        "How many video chunks are decoded at the same time.",
+        "Sets how many parts of a recording are decoded in parallel.\n\n"
+        "Default: Auto — automatically picks 1, 2, or 4 workers based on your detected GPU, CPU threads, and RAM.\n\n"
+        "Lower this to 1 or 2 if your PC feels sluggish during a scan. Higher values finish faster.",
+    ),
+    "pre_sec": (
+        "Seconds Before First Knock/Kill",
+        "How many seconds of gameplay to keep before the first knock or kill.",
+        "How much lead-in footage to include before your first knock, elimination, or squad wipe in a fight.\n\n"
+        "Default: 15 seconds.\n\n"
+        "Increase this if you want to see more of how you positioned before the fight started.",
+    ),
+    "post_sec": (
+        "Seconds After Last Event",
+        "How many seconds to keep after the final knock, kill, or wipe.",
+        "How much footage to keep after the last knock, elimination, or squad wipe in a fight.\n\n"
+        "Default: 8 seconds.\n\n"
+        "Increase this if you want to keep reactions, looting, or banner grabs after the fight.",
+    ),
+    "merge_gap": (
+        "Fight Merge Gap",
+        "Combines back-to-back knocks/kills into one continuous clip.",
+        "If another knock, elimination, or squad wipe happens within this many seconds, Apex Clipper "
+        "merges them into a single clip instead of creating separate overlapping clips.\n\n"
+        "Default: 25 seconds.\n\n"
+        "Increase this to merge longer third-party fights into one clip.",
+    ),
+    "idle_sec": (
+        "Wait After Game Closes (Idle Cooldown)",
+        "How long Auto-Watch waits after recording stops before scanning.",
+        "How many seconds Auto-Watch waits after Steam stops writing new recording chunks before "
+        "starting a background scan.\n\n"
+        "Default: 180 seconds (3 minutes).\n\n"
+        "This prevents scanning during a quick game crash or restart so your FPS is never affected.",
+    ),
+    "fps": (
+        "Accurate Mode Sample Rate",
+        "How many frames per second Accurate Mode inspects.",
+        "How many video frames per second are checked in Accurate Mode.\n\n"
+        "Automatically chosen for your PC (1.0 fps on mid/high PCs, 0.5 fps on entry/low-spec PCs). "
+        "Both reliably catch Apex banners lasting 2.5–4 seconds.\n\n"
+        "Higher values (1.5–2.0 fps) scan slower with minimal benefit; 0.5 fps reduces CPU/OCR load.",
+    ),
+    "autostart": (
+        "Start Automatically With Windows",
+        "Launches Apex Clipper quietly in the system tray when Windows starts.",
+        "Starts Apex Clipper minimized in your Windows system tray whenever you log in, "
+        "so Auto-Watch runs hands-free.\n\n"
+        "Default: Off.\n\n"
+        "Turn this on if you never want to remember to open the app before playing.",
+    ),
+    "notify_on_clips": (
+        "Show Windows Notifications",
+        "Shows a Windows toast popup when new highlight clips are saved.",
+        "Displays a short Windows notification in the bottom-right corner whenever a scan saves new clips. "
+        "Clicking the notification opens the app.\n\n"
+        "Default: On.",
+    ),
+    "minimize_to_tray": (
+        "Minimize to System Tray on Close",
+        "Keeps Auto-Watch running in the tray when you click the X button.",
+        "When turned on, clicking the window close (X) button hides the app to the system tray "
+        "instead of quitting completely, so Auto-Watch keeps working.\n\n"
+        "Default: On.\n\n"
+        "To fully exit while this is on, right-click the tray icon and choose Quit.",
+    ),
+    "steam_account": (
+        "Steam Account",
+        "Steam stores Game Recording settings separately for each Steam account on this PC.",
+        "Choose which local Steam account's settings to view or edit.\n\n"
+        "Each account has its own localconfig.vdf file inside Steam's userdata folder. "
+        "Editing one account does not change your other accounts.",
+    ),
+    "steam_mode": (
+        "Steam Recording Mode",
+        "Controls whether Steam records your gameplay automatically in the background.",
+        "Sets Steam's Game Recording mode for the selected account:\n\n"
+        "- Record in Background: Automatically records your games so Apex Clipper can scan and clip fights.\n"
+        "- Record Manually: Only records when you press Steam's manual start/stop shortcut.\n"
+        "- Off: Disables Steam Game Recording.\n\n"
+        "Changes take effect the next time Steam starts.",
+    ),
+    "steam_minutes": (
+        "Steam Background Recording Length",
+        "How many minutes of rolling background video Steam keeps before overwriting old footage.",
+        "Sets how far back Steam keeps background gameplay footage (minimum 5 minutes; Steam default is 120 minutes).\n\n"
+        "Longer windows use more disk space but keep more matches available for scanning.",
+    ),
+    "steam_quality": (
+        "Steam Video Quality",
+        "Controls Steam's recording bitrate preset (file size vs. sharpness).",
+        "Sets Steam's recording quality preset:\n\n"
+        "- Low: Smallest files.\n"
+        "- Medium: Good balance of sharpness and disk space.\n"
+        "- High (Steam Default): Higher bitrate.\n"
+        "- Ultra: Largest files, highest detail.",
+    ),
+    "steam_height": (
+        "Steam Max Video Height",
+        "Caps the vertical resolution Steam records at.",
+        "Limits the maximum video height Steam records (for example 1080p on a 1440p monitor).\n\n"
+        "Auto records at your native game resolution. Lowering this reduces file size and makes scanning faster.",
+    ),
+    "steam_fps": (
+        "Steam Max Frame Rate",
+        "Caps the recording frame rate (30 fps or 60 fps).",
+        "Sets the maximum frame rate for Steam Game Recording.\n\n"
+        "Default: 60 fps. Choosing 30 fps uses less disk space and GPU encoding power.",
+    ),
+    "steam_rec_dir": (
+        "Steam Recordings Folder",
+        "Where Steam saves new recordings for this account.",
+        "Sets Steam's BackgroundRecordPath for this account.\n\n"
+        "Leave blank (or click 'Use Default') to use Steam's default userdata\\<account>\\gamerecordings folder.\n\n"
+        "Note: Changing this tells Steam where to save NEW recordings on next launch. "
+        "Existing recordings stay in the old folder unless you move them manually.",
+    ),
+    "steam_hw_encode": (
+        "GPU Hardware Video Encoding",
+        "Uses your GPU's dedicated video encoder instead of the CPU.",
+        "When enabled, Steam uses your graphics card's hardware encoder (NVENC / AMD AMF / Intel Quick Sync) "
+        "so background recording has minimal impact on game FPS.\n\n"
+        "Disabling this forces CPU software encoding and disables H.265 / HEVC.",
+    ),
+    "steam_codec": (
+        "Recording Video Codec (H.264 / H.265)",
+        "Choose between H.265 (HEVC) for smaller files or H.264 for widest compatibility.",
+        "- H.265 / HEVC: ~35–45% smaller recordings at the same visual sharpness (requires GPU Hardware Encoding).\n"
+        "- H.264: Widest compatibility across older players and editors, slightly larger files.\n\n"
+        "Apex Clipper supports both H.264 and H.265 natively.",
+    ),
+    "steam_audio": (
+        "Steam Audio Source",
+        "Choose which audio tracks Steam records alongside gameplay.",
+        "- Game audio only: Records only the game's audio (Steam default).\n"
+        "- All system audio: Records game audio plus Discord, music, and other apps.\n"
+        "- Game + selected programs: Records only the apps you picked in Steam's Audio settings.\n\n"
+        "Recommended for Apex Legends: Choose All system audio. Steam's Game audio only "
+        "option can miss Apex Legends game sound.",
+    ),
+    "steam_mic": (
+        "Microphone Recording",
+        "Include your microphone in Steam recordings (plus Mono and Auto Gain Control).",
+        "- Record Microphone: Captures your mic audio in recordings.\n"
+        "- Force Mono: Mixes mic input to mono (useful if your mic only records on the left channel).\n"
+        "- Auto Gain Control: Automatically levels loud/quiet microphone volume.",
+    ),
+    "steam_export_codec": (
+        "Steam Clip Export Codec",
+        "Video codec Steam uses when you manually export a clip from Steam's viewer.",
+        "Controls the codec Steam uses when exporting clips inside Steam:\n\n"
+        "- Default: Matches your recording format.\n"
+        "- H.264: Best compatibility for Discord, phones, and web uploads.\n"
+        "- H.265 / HEVC: Smaller exported MP4 files.",
+    ),
+    "allow_hardware_detection": (
+        "Local Hardware Auto-Tuning & Privacy",
+        "Optional offline hardware check to pick the best defaults for your PC.",
+        "When turned on, Apex Clipper checks your GPU, CPU threads, RAM, primary screen size, and free disk space "
+        "locally in memory to choose the best detection and Steam recording defaults for your PC.\n\n"
+        "Privacy guarantee:\n"
+        "- 100% local and offline — Apex Clipper is strictly a local clipping tool.\n"
+        "- Zero data collection, zero analytics, zero network uploads.\n"
+        "- Your hardware details are NEVER saved to config files, caches, or logs.\n\n"
+        "If turned off, Apex Clipper will not check your hardware and will use safe standard defaults.",
+    ),
+}
+
+
+def _repolish(widget: QWidget) -> None:
+    st = widget.style()
+    if st is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+    widget.update()
+
+
+class ElidingLabel(QLabel):
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        self._full_text = text
+        super().__init__(parent)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = text
+        self.setToolTip(text)
+        self._update_elided_text()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self) -> None:
+        visible = QFontMetrics(self.font()).elidedText(
+            self._full_text,
+            Qt.TextElideMode.ElideRight,
+            max(0, self.contentsRect().width()),
+        )
+        super().setText(visible)
+
+
+_TAG_RE = re.compile(r"^apex_(\d{8})_(\d{6})_(?:c\d+_)?(\d+m\d+s)_(.+)$")
+_SESSION_TS_RE = re.compile(r"(?:bg|fg|clip)_\d+_(\d{8})_(\d{6})")
+_STATE_COLORS = {
+    "watching": "#22c55e",
+    "scanning": "#e63946",
+    "game_active": "#f59e0b",
+    "paused": "#64748b",
+    "error": "#ef4444",
+}
+
+
+def _is_cached_thumbnail(path: Path) -> bool:
+    return not is_reparse_point(path.parent) and not is_reparse_point(path) and path.is_file()
+
+
+class ClipPoster(QLabel):
+    """Fit the gallery image to the player while keeping its original proportions."""
+
+    def paintEvent(self, event) -> None:
+        frame = self.pixmap()
+        if frame.isNull():
+            return
+        size = frame.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        target = QStyle.alignedRect(self.layoutDirection(), Qt.AlignmentFlag.AlignCenter, size, self.rect())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(target, frame, frame.rect())
+        painter.end()
+
+
+class ClickableSlider(QSlider):
+    """Horizontal slider that jumps directly to clicked groove position."""
+
+    clicked_value = Signal(int)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
+            x = int(event.position().x())
+            val = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), x, max(1, self.width()))
+            self.setValue(val)
+            self.clicked_value.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+def _reveal_in_explorer_win32(path: Path) -> None:
+    """Open Explorer and highlight path via Win32 Shell API (immune to explorer.exe comma parsing)."""
+    if sys.platform != "win32":
+        os.startfile(str(path.parent))  # type: ignore[attr-defined]
+        return
+    shell32 = ctypes.WinDLL("shell32", winmode=0x00000800)
+    ole32 = ctypes.WinDLL("ole32", winmode=0x00000800)
+    ole32.CoInitializeEx.argtypes = [wintypes.LPVOID, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+
+    shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+    shell32.SHOpenFolderAndSelectItems.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+    shell32.ILFree.argtypes = [ctypes.c_void_p]
+    shell32.ILFree.restype = None
+
+    co_hr = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    pidl = shell32.ILCreateFromPathW(str(path))
+    if not pidl:
+        if co_hr in (0, 1):
+            ole32.CoUninitialize()
+        raise OSError(f"Could not resolve shell item for: {path}")
+    try:
+        hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+        if hr < 0:
+            raise OSError(f"SHOpenFolderAndSelectItems failed (HRESULT=0x{hr & 0xFFFFFFFF:08X})")
+    finally:
+        shell32.ILFree(pidl)
+        if co_hr in (0, 1):
+            ole32.CoUninitialize()
+
+
+def _fmt_ms(ms: int) -> str:
+    sec = max(0, ms // 1000)
+    m, s = divmod(sec, 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def _format_session_date(sess: SteamSession) -> str:
+    m = _SESSION_TS_RE.search(sess.session_id)
+    if m:
+        d, t = m.groups()
+        return f"{d[0:4]}-{d[4:6]}-{d[6:8]}  {t[0:2]}:{t[2:4]}:{t[4:6]}"
+    if sess.latest_mtime <= 0:
+        return "Unknown"
+    try:
+        return datetime.fromtimestamp(sess.latest_mtime).strftime("%Y-%m-%d  %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return "Unknown"
+
+
+def _format_clip_label(
+    mp4_path: Path,
+    duration_sec: float | None = None,
+    *,
+    size_bytes: int | None = None,
+    mtime: float | None = None,
+) -> str:
+    if size_bytes is None or mtime is None:
+        st = mp4_path.stat()
+        size_bytes = st.st_size
+        mtime = st.st_mtime
+    size_mb = size_bytes / (1024 * 1024)
+    dur_txt = f"{int(round(duration_sec))}s" if duration_sec and duration_sec > 0 else ""
+    m = _TAG_RE.match(mp4_path.stem)
+    if m:
+        date_s, time_s, _offset_s, tags_s = m.groups()
+        dt_disp = f"{date_s[0:4]}-{date_s[4:6]}-{date_s[6:8]} {time_s[0:2]}:{time_s[2:4]}"
+        tags = tags_s.replace("_", " · ").upper()
+        meta = " • ".join(x for x in (dur_txt, f"{size_mb:.1f} MB") if x)
+        return f"{tags}\n{dt_disp}\n{meta}" if meta else f"{tags}\n{dt_disp}"
+    ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+    meta = " • ".join(x for x in (dur_txt, f"{size_mb:.1f} MB") if x)
+    return f"{mp4_path.stem}\n{ts}\n{meta}" if meta else f"{mp4_path.stem}\n{ts}"
+
+
+class FirstRunSetupDialog(QDialog):
+    """First-time welcome dialog to choose and validate the Steam Game Recording folder."""
+
+    def __init__(
+        self,
+        initial_dir: str = "",
+        parent: QWidget | None = None,
+        *,
+        is_first_run: bool = True,
+        initial_allow_hw: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self._is_first_run = is_first_run
+        self._last_validation = FolderValidationResult("invalid", "", "")
+        self._steam_detected_dir: str = ""
+
+        self.setWindowTitle(
+            "Welcome to Apex Clipper — Select Steam Recordings Folder"
+            if is_first_run
+            else "Setup Steam Recordings Folder"
+        )
+        self.setModal(True)
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        if avail is not None:
+            self.setMinimumWidth(min(620, max(480, avail.width() - 40)))
+            self.resize(min(680, avail.width() - 40), min(680, int(avail.height() * 0.90)))
+        else:
+            self.setMinimumWidth(620)
+        icon_file = asset_path("icon.png")
+        if icon_file.exists():
+            self.setWindowIcon(QIcon(str(icon_file)))
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(10)
+
+        title = QLabel("Welcome to Apex Clipper" if is_first_run else "Steam Recordings Folder Setup")
+        title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        lay.addWidget(title)
+
+        subtitle = QLabel(
+            "Select the folder where Steam saves Game Recording files. "
+            "Apex Clipper watches this folder to automatically find and clip your Apex Legends fights."
+        )
+        subtitle.setWordWrap(True)
+        lay.addWidget(subtitle)
+
+        # Folder picker row
+        pick_lbl = QLabel("Steam Recordings Folder:")
+        pick_lbl.setStyleSheet("font-weight: 600;")
+        lay.addWidget(pick_lbl)
+
+        pick_row = QHBoxLayout()
+        pick_row.setSpacing(8)
+        start_dir = (initial_dir or "").strip() or default_recordings_dir()
+        self.ed_folder = QLineEdit(start_dir)
+        self.ed_folder.setPlaceholderText(r"e.g. D:\Recordings or C:\Program Files (x86)\Steam\userdata\<id>\gamerecordings")
+        self.ed_folder.textChanged.connect(self._validate_now)
+        self.btn_browse = QPushButton("Browse...")
+        self.btn_browse.clicked.connect(self._browse)
+        self.btn_use_steam = QPushButton("Use Steam's Folder")
+        self.btn_use_steam.setVisible(False)
+        self.btn_use_steam.clicked.connect(self._use_steam_detected_dir)
+        pick_row.addWidget(self.ed_folder, 1)
+        pick_row.addWidget(self.btn_browse)
+        pick_row.addWidget(self.btn_use_steam)
+        lay.addLayout(pick_row)
+
+        # Scrollable middle cards so buttons stay on-screen even at 150%-200% laptop DPI
+        body_scroll = QScrollArea()
+        body_scroll.setObjectName("SettingsScroll")
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body_widget = QWidget()
+        body_lay = QVBoxLayout(body_widget)
+        body_lay.setContentsMargins(0, 2, 4, 2)
+        body_lay.setSpacing(10)
+
+        # Live validation feedback card
+        self.val_box = QFrame()
+        self.val_box.setObjectName("ValidationBox")
+        self.val_box.setProperty("valState", "info")
+        vb_lay = QVBoxLayout(self.val_box)
+        vb_lay.setContentsMargins(12, 10, 12, 10)
+        vb_lay.setSpacing(6)
+
+        self.val_headline = QLabel("")
+        self.val_headline.setStyleSheet("font-weight: 700; background: transparent;")
+        self.val_headline.setWordWrap(True)
+        self.val_detail = QLabel("")
+        self.val_detail.setStyleSheet("font-size: 12px; background: transparent;")
+        self.val_detail.setWordWrap(True)
+        vb_lay.addWidget(self.val_headline)
+        vb_lay.addWidget(self.val_detail)
+
+        fix_row = QHBoxLayout()
+        fix_row.setContentsMargins(0, 2, 0, 0)
+        self.btn_use_parent = QPushButton("Use Parent Folder")
+        self.btn_use_parent.setObjectName("PrimaryBtn")
+        self.btn_use_parent.setVisible(False)
+        self.btn_use_parent.clicked.connect(self._apply_suggested_root)
+        fix_row.addWidget(self.btn_use_parent)
+        fix_row.addStretch(1)
+        vb_lay.addLayout(fix_row)
+        body_lay.addWidget(self.val_box)
+
+        # Expected Steam folder contents checklist
+        expect_card = QFrame()
+        expect_card.setObjectName("SetupCard")
+        ex_lay = QVBoxLayout(expect_card)
+        ex_lay.setContentsMargins(14, 12, 14, 12)
+        ex_lay.setSpacing(5)
+
+        ex_title = QLabel("What belongs inside a valid Steam recordings folder:")
+        ex_title.setStyleSheet("font-weight: 700; background: transparent;")
+        ex_lay.addWidget(ex_title)
+
+        self.chk_video = QLabel()
+        self.chk_clips = QLabel()
+        self.chk_timelines = QLabel()
+        self.chk_pb = QLabel()
+        for lbl in (self.chk_video, self.chk_clips, self.chk_timelines, self.chk_pb):
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("font-size: 12px; background: transparent;")
+            ex_lay.addWidget(lbl)
+
+        where_lbl = QLabel(
+            "Tip: In Steam, check Steam → Settings → Game Recording → Recording Folder to see where Steam saves files."
+        )
+        where_lbl.setObjectName("MutedHint")
+        where_lbl.setWordWrap(True)
+        ex_lay.addWidget(where_lbl)
+        body_lay.addWidget(expect_card)
+
+        # Compact read-only Steam Game Recording status summary
+        steam_card = QFrame()
+        steam_card.setObjectName("SetupCard")
+        st_lay = QHBoxLayout(steam_card)
+        st_lay.setContentsMargins(14, 10, 14, 10)
+        st_lay.setSpacing(10)
+        self.lbl_steam_summary_badge = QLabel("")
+        self.lbl_steam_summary_badge.setObjectName("SteamStatusBadge")
+        self.lbl_steam_summary_note = QLabel("")
+        self.lbl_steam_summary_note.setWordWrap(True)
+        self.lbl_steam_summary_note.setStyleSheet("font-size: 12px; background: transparent;")
+        st_lay.addWidget(self.lbl_steam_summary_badge)
+        st_lay.addWidget(self.lbl_steam_summary_note, 1)
+        body_lay.addWidget(steam_card)
+
+        # Optional local hardware check permission card (strict opt-in — zero probing until allowed)
+        hw_card = QFrame()
+        hw_card.setObjectName("SetupCard")
+        hw_lay = QVBoxLayout(hw_card)
+        hw_lay.setContentsMargins(14, 10, 14, 10)
+        hw_lay.setSpacing(4)
+
+        hw_title = QLabel("Optional: Local Hardware Auto-Tuning (100% Private)")
+        hw_title.setStyleSheet("font-weight: 700; background: transparent;")
+        hw_lay.addWidget(hw_title)
+
+        self.cb_allow_hw = QCheckBox(
+            "Allow local hardware check (GPU, CPU, RAM, screen, disk) to auto-pick best defaults"
+        )
+        self.cb_allow_hw.setChecked(bool(initial_allow_hw))
+        self.cb_allow_hw.toggled.connect(self._update_hw_preview)
+        hw_lay.addWidget(self.cb_allow_hw)
+
+        self.lbl_hw_preview = QLabel("")
+        self.lbl_hw_preview.setWordWrap(True)
+        self.lbl_hw_preview.setStyleSheet("font-size: 12px; background: transparent;")
+        hw_lay.addWidget(self.lbl_hw_preview)
+
+        privacy_note = QLabel(
+            "Privacy: Apex Clipper is strictly a local clipping tool. Nothing is collected, saved, or sent anywhere — "
+            "everything runs 100% offline on your PC. You can change this anytime in Settings."
+        )
+        privacy_note.setObjectName("MutedHint")
+        privacy_note.setWordWrap(True)
+        hw_lay.addWidget(privacy_note)
+        body_lay.addWidget(hw_card)
+        body_lay.addStretch(1)
+        body_scroll.setWidget(body_widget)
+        lay.addWidget(body_scroll, 1)
+
+        # Action buttons
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.btn_cancel = QPushButton("Skip for Now" if is_first_run else "Cancel")
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_save = QPushButton("Save && Continue" if is_first_run else "Use This Folder")
+        self.btn_save.setObjectName("PrimaryBtn")
+        self.btn_save.clicked.connect(self._on_accept)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_save)
+        lay.addLayout(btn_row)
+
+        self._load_steam_status()
+        self._update_hw_preview()
+        self._validate_now()
+
+    def selected_dir(self) -> str:
+        return self.ed_folder.text().strip()
+
+    def allow_hardware_detection(self) -> bool:
+        return self.cb_allow_hw.isChecked()
+
+    def _update_hw_preview(self) -> None:
+        if self.cb_allow_hw.isChecked():
+            hw = detect_hardware(self.ed_folder.text().strip() or None)
+            rec = recommend_app_defaults(hw)
+            self.lbl_hw_preview.setText(
+                f"Auto-tuned for your PC: {rec['summary']}  ({hw.short_summary()})"
+            )
+        else:
+            self.lbl_hw_preview.setText(
+                "Hardware check is off — Apex Clipper will use standard defaults (Accurate · Auto GPU · 2 workers · 1 fps)."
+            )
+
+    def _browse(self) -> None:
+        start = self.ed_folder.text().strip()
+        if not start or not Path(start).is_dir():
+            start = str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Select Steam Recordings Folder", start)
+        if chosen:
+            self.ed_folder.setText(chosen)
+
+    def _use_steam_detected_dir(self) -> None:
+        if self._steam_detected_dir:
+            self.ed_folder.setText(self._steam_detected_dir)
+
+    def _apply_suggested_root(self) -> None:
+        if self._last_validation.suggested_root:
+            self.ed_folder.setText(self._last_validation.suggested_root)
+
+    def _load_steam_status(self) -> None:
+        try:
+            accounts = list_steam_accounts()
+        except Exception:
+            accounts = []
+        if not accounts:
+            self.lbl_steam_summary_badge.setText("Steam Not Found")
+            self.lbl_steam_summary_badge.setProperty("steamState", "unknown")
+            _repolish(self.lbl_steam_summary_badge)
+            self.lbl_steam_summary_note.setText(
+                "Could not read Steam's local config automatically. Browse to your Steam recordings folder above."
+            )
+            return
+
+        primary = accounts[0]
+        try:
+            gr = read_game_recording_settings(primary.localconfig_path)
+        except Exception:
+            self.lbl_steam_summary_badge.setText("Steam Config Unreadable")
+            self.lbl_steam_summary_badge.setProperty("steamState", "unknown")
+            _repolish(self.lbl_steam_summary_badge)
+            self.lbl_steam_summary_note.setText(f"Found Steam account {primary.account_name or primary.account_id}.")
+            return
+
+        eff_dir = gr.effective_recordings_dir(primary)
+        if eff_dir.is_dir():
+            self._steam_detected_dir = str(eff_dir)
+            self.btn_use_steam.setToolTip(f"Use Steam's configured folder: {eff_dir}")
+
+        who = primary.account_name or f"Account {primary.account_id}"
+        if gr.is_recording_apex_in_background:
+            self.lbl_steam_summary_badge.setText("Steam Recording: ON")
+            self.lbl_steam_summary_badge.setProperty("steamState", "ok")
+            self.lbl_steam_summary_note.setText(
+                f"{who} — Background recording active ({gr.background_minutes} min, {gr.quality_short_label()}, {gr.height_short_label()})."
+            )
+        elif gr.mode == MODE_BACKGROUND and gr.apex_per_game_disabled:
+            self.lbl_steam_summary_badge.setText("Apex Recording: Disabled")
+            self.lbl_steam_summary_badge.setProperty("steamState", "warn")
+            self.lbl_steam_summary_note.setText(
+                f"{who} — Background recording is ON, but Apex Legends is disabled per-game. You can re-enable it in Settings."
+            )
+        elif gr.mode == MODE_MANUAL:
+            self.lbl_steam_summary_badge.setText("Steam Recording: Manual")
+            self.lbl_steam_summary_badge.setProperty("steamState", "warn")
+            self.lbl_steam_summary_note.setText(
+                f"{who} — Steam is set to Manual Recording. Switch to Background Recording in Steam or Settings for Auto-Watch."
+            )
+        else:
+            self.lbl_steam_summary_badge.setText("Steam Recording: OFF")
+            self.lbl_steam_summary_badge.setProperty("steamState", "off")
+            self.lbl_steam_summary_note.setText(
+                f"{who} — Steam Background Recording is OFF. Enable it in Steam or in Apex Clipper Settings (while Steam is closed)."
+            )
+        _repolish(self.lbl_steam_summary_badge)
+
+    def _validate_now(self) -> None:
+        res = validate_recordings_folder(self.ed_folder.text())
+        self._last_validation = res
+
+        state_map = {
+            "valid_apex": "valid",
+            "valid_empty": "info",
+            "subfolder": "warn",
+            "warning": "warn",
+            "invalid": "error",
+        }
+        self.val_box.setProperty("valState", state_map.get(res.status, "info"))
+        _repolish(self.val_box)
+        self.val_headline.setText(res.headline)
+        self.val_detail.setText(res.detail)
+
+        show_parent_fix = res.status == "subfolder" and bool(res.suggested_root)
+        self.btn_use_parent.setVisible(show_parent_fix)
+        if show_parent_fix:
+            self.btn_use_parent.setText(f"Use Parent Folder ({res.suggested_root})")
+
+        cur_norm = self.ed_folder.text().strip().rstrip("\\/").lower()
+        steam_norm = self._steam_detected_dir.strip().rstrip("\\/").lower()
+        self.btn_use_steam.setVisible(bool(steam_norm) and cur_norm != steam_norm)
+
+        def _mark(found: bool, text: str) -> str:
+            return f"✓  {text}" if found else f"○  {text}"
+
+        mpd_note = " (session.mpd found)" if res.has_session_mpd else " (contains bg_* or fg_* folders with session.mpd)"
+        self.chk_video.setText(_mark(res.has_video_dir, f"video/ folder{mpd_note}"))
+        self.chk_clips.setText(_mark(res.has_clips_dir, "clips/ folder (optional — holds saved Steam clip_* folders)"))
+        self.chk_timelines.setText(_mark(res.has_timelines_dir, "timelines/ folder (Steam recording timeline data)"))
+        self.chk_pb.setText(_mark(res.has_gamerecording_pb, "gamerecording.pb (Steam Game Recording index file)"))
+
+        self.btn_save.setEnabled(res.status not in ("invalid", "subfolder"))
+
+    def _on_accept(self) -> None:
+        if self._last_validation.status in ("invalid", "subfolder"):
+            return
+        self.accept()
+
+
+class MainWindow(QMainWindow):
+    _thumb_ready = Signal(int, str, str, float)  # (epoch, mp4_path, thumb_path, duration_sec)
+
+    def __init__(self, cfg: AppConfig, *, start_worker: bool = True, defer_initial_load: bool = False) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self._quitting = False
+        self._shutdown_done = False
+        self._deleting_clip = False
+        self._initial_ui_loaded = not defer_initial_load
+        self._is_scanning = False
+        self._scan_pending = False
+        self._current_clip: Path | None = None
+        self._seeking = False
+        self._volume_save_timer = QTimer(self)
+        self._volume_save_timer.setSingleShot(True)
+        self._volume_save_timer.setInterval(500)
+        self._volume_save_timer.timeout.connect(self._save_player_volume)
+        self._clip_items: dict[str, QListWidgetItem] = {}
+        self._session_source_dir: str = cfg.recordings_dir
+        self._discovered_sessions: list[SteamSession] = []
+        self._last_scan_new_clips: int = 0
+        self._last_checked_item_row: int | None = None
+        self._info_buttons: dict[str, QToolButton] = {}
+        self.step_labels: list[QLabel] = []
+        self._instance_server = None
+        self._suppress_autoplay: bool = False
+        self._thumb_epoch: int = 0
+        self._thumb_queue: queue.Queue[tuple[int, Path, Path, bool]] = queue.Queue()
+        self._thumb_inflight: set[tuple[int, Path]] = set()
+        self._failed_thumb_keys: set[str] = set()
+        self._clip_durations: dict[str, float] = {}
+        self._pending_dur_save_dir: Path | None = None
+        self._dur_save_timer = QTimer(self)
+        self._dur_save_timer.setSingleShot(True)
+        self._dur_save_timer.setInterval(1500)
+        self._dur_save_timer.timeout.connect(self._flush_clip_durations)
+        self._thumb_lock = threading.Lock()
+        self._thumb_thread: threading.Thread | None = None
+        self._steam_accounts: list[SteamAccount] = []
+        self._steam_account_readable: bool = True
+        self._steam_form_dirty: bool = False
+        self._steam_banner_dismissed: bool = False
+        self._last_steam_file_sig: tuple[str, int, int] | None = None
+        self._last_steam_gate_state: str = ""
+        self._last_no_steam_poll: float = 0.0
+        self._steam_watch_timer = QTimer(self)
+        self._steam_watch_timer.setInterval(1200)
+        self._steam_watch_timer.timeout.connect(self._poll_steam_live_status)
+
+        self.setWindowTitle("Apex Clipper")
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        if avail is not None:
+            min_w = min(820, max(640, avail.width() - 32))
+            min_h = min(500, max(420, avail.height() - 32))
+            init_w = min(1140, int(avail.width() * 0.92))
+            init_h = min(690, int(avail.height() * 0.90))
+            self.setMinimumSize(min_w, min_h)
+            self.resize(max(min_w, init_w), max(min_h, init_h))
+        else:
+            self.resize(1140, 690)
+            self.setMinimumSize(820, 500)
+
+        icon_file = asset_path("icon.png")
+        self.app_icon = QIcon(str(icon_file)) if icon_file.exists() else self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
+        self.setWindowIcon(self.app_icon)
+
+        self._build_ui()
+        self._setup_player()
+        self._setup_tray()
+        self._setup_shortcuts()
+
+        self._thumb_ready.connect(self._on_thumb_ready)
+
+        self.worker = WatcherWorker(self.cfg, self)
+        self.worker.status_changed.connect(self._on_status_changed)
+        self.worker.progress_changed.connect(self._on_progress_changed)
+        self.worker.scanning_changed.connect(self._on_scanning_changed)
+        self.worker.scan_paused_changed.connect(self._on_scan_paused_changed)
+        self.worker.clip_saved.connect(self._on_clip_saved)
+        self.worker.batch_finished.connect(self._on_batch_finished)
+        self.worker.error_occurred.connect(self._on_error)
+        if self.cfg.auto_watch_paused:
+            self.worker.set_paused(True)
+            self.btn_pause.setText("Auto-Watch: OFF")
+            self.btn_pause.setObjectName("WatchToggleOff")
+            _repolish(self.btn_pause)
+            self.tray_pause_action.setText("Turn Auto-Watch ON")
+        if start_worker:
+            self.worker.start()
+
+        if self._initial_ui_loaded:
+            self.refresh_clips()
+            self.refresh_sessions()
+            self.refresh_steam_recording_status()
+
+    # ---------- UI Construction ----------
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        main_layout = QVBoxLayout(root)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # Header bar
+        header = QFrame()
+        header.setObjectName("HeaderBar")
+        h_lay = QHBoxLayout(header)
+        h_lay.setContentsMargins(16, 10, 16, 10)
+        h_lay.setSpacing(10)
+
+        self.status_dot = QLabel("●")
+        self.status_dot.setStyleSheet("color: #22c55e; font-size: 14px;")
+        self.status_label = ElidingLabel("Watching for finished Apex sessions")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_label.setStyleSheet("font-weight: 600;")
+
+        h_lay.addWidget(self.status_dot)
+        h_lay.addWidget(self.status_label, 1)
+
+        self.btn_go_sessions = QPushButton("Scan Sessions...")
+        self.btn_go_sessions.setObjectName("PrimaryBtn")
+        self.btn_go_sessions.clicked.connect(self._open_sessions_tab)
+
+        self.btn_pause_scan = QPushButton("Pause Scan")
+        self.btn_pause_scan.setVisible(False)
+        self.btn_pause_scan.clicked.connect(self._toggle_pause_scan)
+
+        self.btn_stop_scan = QPushButton("Stop Scan")
+        self.btn_stop_scan.setObjectName("DangerBtn")
+        self.btn_stop_scan.setVisible(False)
+        self.btn_stop_scan.clicked.connect(self._cancel_scan)
+
+        self.btn_pause = QPushButton("Auto-Watch: ON")
+        self.btn_pause.setObjectName("WatchToggleOn")
+        self.btn_pause.setToolTip(
+            "Automatically scans finished Apex recordings in the background after you close the game. "
+            "Click to turn Auto-Watch on or off."
+        )
+        self.btn_pause.clicked.connect(self._toggle_pause)
+
+        self.btn_open_dir = QPushButton("Open Clips Folder")
+        self.btn_open_dir.clicked.connect(self._open_clips_folder)
+
+        self.btn_theme = QPushButton("Light" if self.cfg.theme == "dark" else "Dark")
+        self.btn_theme.setMinimumWidth(64)
+        self.btn_theme.setToolTip("Switch between light and dark appearance.")
+        self.btn_theme.clicked.connect(self._toggle_theme)
+
+        for b in (self.btn_go_sessions, self.btn_pause, self.btn_open_dir, self.btn_theme):
+            h_lay.addWidget(b)
+
+        main_layout.addWidget(header)
+
+        # Progress bar strip (hidden when idle)
+        self.progress_wrap = QWidget()
+        p_lay = QHBoxLayout(self.progress_wrap)
+        p_lay.setContentsMargins(16, 6, 16, 6)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_text = ElidingLabel("")
+        self.progress_text.setStyleSheet("font-size: 12px;")
+        self.progress_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        p_lay.addWidget(self.progress_bar, 2)
+        p_lay.addWidget(self.progress_text, 3)
+        p_lay.addWidget(self.btn_pause_scan)
+        p_lay.addWidget(self.btn_stop_scan)
+        self.progress_wrap.setVisible(False)
+        main_layout.addWidget(self.progress_wrap)
+
+        # Optional warning banner when Steam Background Recording is OFF or Apex is disabled per-game
+        self.steam_banner = QFrame()
+        self.steam_banner.setObjectName("SteamBanner")
+        sb_lay = QHBoxLayout(self.steam_banner)
+        sb_lay.setContentsMargins(16, 7, 16, 7)
+        sb_lay.setSpacing(10)
+        self.lbl_steam_banner = QLabel("")
+        self.lbl_steam_banner.setStyleSheet("font-weight: 600; background: transparent;")
+        self.lbl_steam_banner.setWordWrap(True)
+        btn_banner_cfg = QPushButton("Configure Steam Recording...")
+        btn_banner_cfg.clicked.connect(self._open_steam_settings_section)
+        btn_banner_dismiss = QPushButton("Dismiss")
+        btn_banner_dismiss.clicked.connect(self._dismiss_steam_banner)
+        sb_lay.addWidget(self.lbl_steam_banner, 1)
+        sb_lay.addWidget(btn_banner_cfg)
+        sb_lay.addWidget(btn_banner_dismiss)
+        self.steam_banner.setVisible(False)
+        main_layout.addWidget(self.steam_banner)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_clips_tab(), "Clips")
+        self.tabs.addTab(self._build_sessions_tab(), "Sessions")
+        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        main_layout.addWidget(self.tabs, 1)
+
+    def _build_clips_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(14, 12, 14, 14)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Left: clip gallery list
+        left = QWidget()
+        l_lay = QVBoxLayout(left)
+        l_lay.setContentsMargins(0, 0, 8, 0)
+        l_lay.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        self.clip_count_label = QLabel("Clips (0)")
+        self.clip_count_label.setStyleSheet("font-weight: 700; font-size: 14px;")
+        btn_refresh = QPushButton("Refresh")
+        btn_refresh.clicked.connect(self.refresh_clips)
+        top_row.addWidget(self.clip_count_label, 1)
+        top_row.addWidget(btn_refresh)
+        l_lay.addLayout(top_row)
+
+        self.clip_list = QListWidget()
+        self.clip_list.setIconSize(QSize(112, 63))
+        self.clip_list.setSpacing(2)
+        self.clip_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.clip_list.currentItemChanged.connect(self._on_clip_selected)
+        l_lay.addWidget(self.clip_list, 1)
+
+        self.empty_panel = QWidget()
+        ep_lay = QVBoxLayout(self.empty_panel)
+        ep_lay.setContentsMargins(16, 24, 16, 24)
+        ep_lay.setSpacing(14)
+        ep_lay.addStretch(1)
+
+        self.empty_label = QLabel(
+            "No clips saved yet.\n\nPick an Apex recording or saved Steam clip\n"
+            "in the Sessions tab to scan for highlights."
+        )
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ep_lay.addWidget(self.empty_label)
+
+        self.btn_empty_go_sessions = QPushButton("Go to Sessions to Scan Recordings →")
+        self.btn_empty_go_sessions.setObjectName("PrimaryBtn")
+        self.btn_empty_go_sessions.setMinimumHeight(38)
+        self.btn_empty_go_sessions.clicked.connect(self._open_sessions_tab)
+        ep_lay.addWidget(self.btn_empty_go_sessions, alignment=Qt.AlignmentFlag.AlignCenter)
+        ep_lay.addStretch(1)
+
+        self.empty_panel.setVisible(False)
+        l_lay.addWidget(self.empty_panel, 1)
+
+        # Right: built-in video player
+        right = QWidget()
+        r_lay = QVBoxLayout(right)
+        r_lay.setContentsMargins(8, 0, 0, 0)
+        r_lay.setSpacing(10)
+
+        self.now_playing_label = ElidingLabel("Select a clip to watch")
+        self.now_playing_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.now_playing_label.setStyleSheet("font-weight: 700; font-size: 14px;")
+        r_lay.addWidget(self.now_playing_label)
+
+        video_frame = QFrame()
+        video_frame.setStyleSheet("background-color: #090a0d; border: 1px solid #252a34; border-radius: 8px;")
+        v_lay = QVBoxLayout(video_frame)
+        v_lay.setContentsMargins(2, 2, 2, 2)
+        self.player_stack = QStackedWidget()
+        self.clip_poster = ClipPoster()
+        self.clip_poster.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.video_widget = QVideoWidget()
+        self.player_stack.addWidget(self.clip_poster)
+        self.player_stack.addWidget(self.video_widget)
+        v_lay.addWidget(self.player_stack)
+        r_lay.addWidget(video_frame, 1)
+
+        # Controls bar
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(10)
+        self.btn_play = QPushButton("Play")
+        self.btn_play.setMinimumWidth(78)
+        self.btn_play.clicked.connect(self._toggle_play)
+
+        self.seek_slider = ClickableSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.sliderPressed.connect(self._on_seek_start)
+        self.seek_slider.sliderReleased.connect(self._on_seek_end)
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
+        self.seek_slider.clicked_value.connect(self._on_seek_clicked)
+
+        self.time_label = QLabel("00:00 / 00:00")
+        self.time_label.setStyleSheet("font-family: Consolas, monospace;")
+
+        self.btn_mute = QPushButton("Unmute" if self.cfg.player_muted else "Mute")
+        self.btn_mute.setMinimumWidth(58)
+        self.btn_mute.setToolTip("Mute or unmute clip playback.")
+        self.btn_mute.clicked.connect(self._toggle_mute)
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(0 if self.cfg.player_muted else self.cfg.player_volume)
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+
+        ctrl.addWidget(self.btn_play)
+        ctrl.addWidget(self.seek_slider, 1)
+        ctrl.addWidget(self.time_label)
+        ctrl.addWidget(self.btn_mute)
+        ctrl.addWidget(self.vol_slider)
+        r_lay.addLayout(ctrl)
+
+        # File actions bar
+        actions = QHBoxLayout()
+        self.btn_reveal = QPushButton("Show in Explorer")
+        self.btn_reveal.clicked.connect(self._reveal_current_clip)
+        self.btn_external = QPushButton("Open in External Player")
+        self.btn_external.clicked.connect(self._open_external_player)
+        self.btn_delete = QPushButton("Delete Clip")
+        self.btn_delete.setObjectName("DangerBtn")
+        self.btn_delete.clicked.connect(self._delete_current_clip)
+
+        actions.addWidget(self.btn_reveal)
+        actions.addWidget(self.btn_external)
+        actions.addStretch(1)
+        actions.addWidget(self.btn_delete)
+        r_lay.addLayout(actions)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setSizes([360, 740])
+        lay.addWidget(splitter, 1)
+        return tab
+
+    def _build_sessions_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        # Live 4-step workflow guide bar (always visible, updates live as user progresses)
+        step_bar = QFrame()
+        step_bar.setObjectName("StepBar")
+        sb_lay = QHBoxLayout(step_bar)
+        sb_lay.setContentsMargins(12, 8, 12, 8)
+        sb_lay.setSpacing(8)
+        self.step_labels = []
+        default_steps = [
+            "1. Choose Folder",
+            "2. Pick Sessions",
+            "3. Scan Selected",
+            "4. Watch in Clips",
+        ]
+        for idx, title in enumerate(default_steps):
+            lbl = QLabel(title)
+            lbl.setObjectName("StepPill")
+            lbl.setProperty("stepState", "pending")
+            self.step_labels.append(lbl)
+            sb_lay.addWidget(lbl)
+            if idx < len(default_steps) - 1:
+                arr = QLabel("→")
+                arr.setObjectName("StepArrow")
+                sb_lay.addWidget(arr)
+        sb_lay.addStretch(1)
+        lay.addWidget(step_bar)
+
+        # Folder picker bar (choosing a folder lists sessions; NEVER auto-scans)
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(8)
+        lbl_src = QLabel("Source Folder:")
+        lbl_src.setStyleSheet("font-weight: 600;")
+        self.ed_session_dir = QLineEdit(self._session_source_dir)
+        self.ed_session_dir.setReadOnly(True)
+        btn_choose = QPushButton("Choose Folder...")
+        btn_choose.clicked.connect(self._choose_session_folder)
+        btn_ref = QPushButton("Refresh")
+        btn_ref.clicked.connect(self.refresh_sessions)
+
+        folder_row.addWidget(lbl_src)
+        folder_row.addWidget(self.ed_session_dir, 1)
+        folder_row.addWidget(btn_choose)
+        folder_row.addWidget(btn_ref)
+        lay.addLayout(folder_row)
+
+        # Selection & Scan actions bar
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        btn_sel_new = QPushButton("Select Unscanned")
+        btn_sel_new.clicked.connect(self._select_unscanned_sessions)
+        btn_sel_all = QPushButton("Select All")
+        btn_sel_all.clicked.connect(lambda: self._set_all_session_checks(True))
+        btn_sel_none = QPushButton("Clear")
+        btn_sel_none.clicked.connect(lambda: self._set_all_session_checks(False))
+
+        self.cb_force_rescan = QCheckBox("Force re-scan cached")
+        self.btn_clear_cache = QPushButton("Clear Cache")
+        self.btn_clear_cache.clicked.connect(self._clear_cache)
+
+        self.btn_scan_selected = QPushButton("Scan Selected (0)")
+        self.btn_scan_selected.setObjectName("PrimaryBtn")
+        self.btn_scan_selected.setEnabled(False)
+        self.btn_scan_selected.clicked.connect(self._scan_selected_sessions)
+        self.btn_delete_sessions = QPushButton("Delete Selected")
+        self.btn_delete_sessions.setObjectName("DangerBtn")
+        self.btn_delete_sessions.setEnabled(False)
+        self.btn_delete_sessions.setToolTip("Move checked Steam session folders to the Recycle Bin.")
+        self.btn_delete_sessions.clicked.connect(self._delete_selected_sessions)
+
+        act_row.addWidget(btn_sel_new)
+        act_row.addWidget(btn_sel_all)
+        act_row.addWidget(btn_sel_none)
+        act_row.addSpacing(10)
+        act_row.addWidget(self.cb_force_rescan)
+        act_row.addStretch(1)
+        act_row.addWidget(self.btn_clear_cache)
+        act_row.addWidget(self.btn_scan_selected)
+        act_row.addWidget(self.btn_delete_sessions)
+        lay.addLayout(act_row)
+
+        # Sessions table
+        self.session_table = QTableWidget(0, 5)
+        self.session_table.setHorizontalHeaderLabels(["Session", "Type", "Length", "Size", "Cache Status"])
+        self.session_table.verticalHeader().setVisible(False)
+        self.session_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.session_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        hdr = self.session_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.session_table.itemChanged.connect(self._on_session_item_changed)
+        self.session_table.cellClicked.connect(self._on_session_cell_clicked)
+        lay.addWidget(self.session_table, 1)
+
+        feedback_row = QHBoxLayout()
+        feedback_row.setSpacing(10)
+        self.session_feedback = QLabel("Click any session row to select it, then click 'Scan Selected'.")
+        self.session_feedback.setStyleSheet("font-size: 12px;")
+        self.btn_watch_new_clips = QPushButton("Watch New Clips →")
+        self.btn_watch_new_clips.setObjectName("SuccessBtn")
+        self.btn_watch_new_clips.setVisible(False)
+        self.btn_watch_new_clips.clicked.connect(self._open_clips_tab)
+        feedback_row.addWidget(self.session_feedback, 1)
+        feedback_row.addWidget(self.btn_watch_new_clips)
+        lay.addLayout(feedback_row)
+        return tab
+
+    def _make_info_btn(self, key: str) -> QToolButton:
+        title, tip, body = SETTING_INFO[key]
+        btn = QToolButton()
+        btn.setText("?")
+        btn.setObjectName("InfoBtn")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(f"{tip} (Click for details)")
+        btn.clicked.connect(lambda _checked=False, t=title, b=body: QMessageBox.information(self, t, b))
+        self._info_buttons[key] = btn
+        return btn
+
+    def _with_info(self, item: QWidget | QHBoxLayout, key: str, *, stretch_after: bool = True) -> QWidget:
+        wrap = QWidget()
+        wrap.setObjectName("FieldWrap")
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        if isinstance(item, QHBoxLayout):
+            row.addLayout(item, 1)
+        else:
+            row.addWidget(item)
+        row.addWidget(self._make_info_btn(key))
+        if stretch_after:
+            row.addStretch(1)
+        return wrap
+
+    def _make_advanced_drawer(
+        self, collapsed_label: str, expanded_label: str
+    ) -> tuple[QPushButton, QFrame, QFormLayout]:
+        col_txt = f"▸  {collapsed_label.replace('&', '&&')}"
+        exp_txt = f"▾  {expanded_label.replace('&', '&&')}"
+        btn = QPushButton(col_txt)
+        btn.setObjectName("AdvancedToggleBtn")
+        btn.setCheckable(True)
+        btn.setChecked(False)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        drawer = QFrame()
+        drawer.setObjectName("AdvancedDrawer")
+        drawer.setVisible(False)
+        d_form = QFormLayout(drawer)
+        d_form.setContentsMargins(14, 12, 14, 12)
+        d_form.setSpacing(10)
+        d_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        def _on_toggle(checked: bool) -> None:
+            drawer.setVisible(checked)
+            btn.setText(exp_txt if checked else col_txt)
+
+        btn.toggled.connect(_on_toggle)
+        return btn, drawer, d_form
+
+    def _aligned_label(self, text: str, width: int) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setMinimumWidth(width)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        return lbl
+
+    def _build_settings_tab(self) -> QWidget:
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(20, 14, 20, 16)
+        outer.setSpacing(12)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("SettingsScroll")
+        scroll.setWidgetResizable(True)
+        self.settings_scroll = scroll
+        scroll_content = QWidget()
+        sc_lay = QVBoxLayout(scroll_content)
+        sc_lay.setContentsMargins(4, 4, 12, 4)
+
+        auto_tune_card = QFrame()
+        auto_tune_card.setObjectName("SetupCard")
+        at_lay = QVBoxLayout(auto_tune_card)
+        at_lay.setContentsMargins(14, 10, 14, 10)
+        at_lay.setSpacing(4)
+
+        at_hdr = QHBoxLayout()
+        at_hdr.setSpacing(8)
+        self.cb_allow_hw_detect = QCheckBox(
+            "Allow local hardware check to auto-tune defaults (100% offline — no data collected, saved, or sent)"
+        )
+        self.cb_allow_hw_detect.setStyleSheet("font-weight: 600;")
+        self.cb_allow_hw_detect.setChecked(bool(self.cfg.allow_hardware_detection))
+        self.cb_allow_hw_detect.toggled.connect(self._on_hw_permission_toggled)
+        at_hdr.addWidget(self.cb_allow_hw_detect, 1)
+        at_hdr.addWidget(self._make_info_btn("allow_hardware_detection"))
+        at_lay.addLayout(at_hdr)
+
+        self.lbl_app_hw_summary = QLabel("")
+        self.lbl_app_hw_summary.setObjectName("MutedHint")
+        self.lbl_app_hw_summary.setWordWrap(True)
+        at_lay.addWidget(self.lbl_app_hw_summary)
+        sc_lay.addWidget(auto_tune_card)
+        sc_lay.addSpacing(10)
+
+        app_label_w = 235
+        form = QFormLayout()
+        form.setSpacing(11)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        # --- Basic Settings (always shown) ---
+        rec_row = QHBoxLayout()
+        self.ed_rec_dir = QLineEdit(self.cfg.recordings_dir)
+        btn_rec = QPushButton("Browse...")
+        btn_rec.clicked.connect(lambda: self._browse_dir(self.ed_rec_dir))
+        rec_row.addWidget(self.ed_rec_dir, 1)
+        rec_row.addWidget(btn_rec)
+        form.addRow(
+            self._aligned_label("Steam Recordings Folder:", app_label_w),
+            self._with_info(rec_row, "recordings_dir", stretch_after=False),
+        )
+
+        out_row = QHBoxLayout()
+        self.ed_out_dir = QLineEdit(self.cfg.output_dir)
+        btn_out = QPushButton("Browse...")
+        btn_out.clicked.connect(lambda: self._browse_dir(self.ed_out_dir))
+        out_row.addWidget(self.ed_out_dir, 1)
+        out_row.addWidget(btn_out)
+        form.addRow(
+            self._aligned_label("Exported Clips Folder:", app_label_w),
+            self._with_info(out_row, "output_dir", stretch_after=False),
+        )
+
+        self.sp_pre = QSpinBox()
+        self.sp_pre.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.sp_pre.setRange(3, 120)
+        self.sp_pre.setSuffix(" s")
+        self.sp_pre.setMaximumWidth(120)
+        pre_wrap, _, _ = self._with_step_controls(self.sp_pre)
+        form.addRow(
+            self._aligned_label("Seconds Before First Knock/Kill:", app_label_w),
+            self._with_info(pre_wrap, "pre_sec"),
+        )
+
+        self.sp_post = QSpinBox()
+        self.sp_post.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.sp_post.setRange(2, 60)
+        self.sp_post.setSuffix(" s")
+        self.sp_post.setMaximumWidth(120)
+        post_wrap, _, _ = self._with_step_controls(self.sp_post)
+        form.addRow(
+            self._aligned_label("Seconds After Last Event:", app_label_w),
+            self._with_info(post_wrap, "post_sec"),
+        )
+
+        self.cb_autostart = QCheckBox("Start automatically with Windows (minimized to system tray)")
+        form.addRow("", self._with_info(self.cb_autostart, "autostart"))
+
+        self.cb_notify = QCheckBox("Show Windows notification when new clips are saved")
+        form.addRow("", self._with_info(self.cb_notify, "notify_on_clips"))
+
+        self.cb_min_tray = QCheckBox("Minimize to system tray when closing window")
+        form.addRow("", self._with_info(self.cb_min_tray, "minimize_to_tray"))
+
+        sc_lay.addLayout(form)
+        sc_lay.addSpacing(8)
+
+        # --- Advanced Detection & Clipping Settings (collapsed by default) ---
+        self.btn_app_advanced, self.app_advanced_box, adv_form = self._make_advanced_drawer(
+            "Advanced Detection & Clipping Settings  (Speed Mode, GPU/CPU, Workers, Sample Rate, Merge Gap, Cooldown)",
+            "Hide Advanced Detection & Clipping Settings",
+        )
+        adv_label_w = app_label_w - 14
+
+        self.cmb_speed = QComboBox()
+        self.cmb_speed.addItem("Accurate — GPU + Template Filter (~1 fps, full recall)", "accurate")
+        self.cmb_speed.addItem("Turbo — 3s Keyframes (~4x faster, can miss brief single knocks)", "turbo")
+        self.cmb_speed.setMaximumWidth(460)
+        self.cmb_speed.currentIndexChanged.connect(self._update_speed_dependent_controls)
+        adv_form.addRow(
+            self._aligned_label("Scan Speed Mode:", adv_label_w),
+            self._with_info(self.cmb_speed, "speed_mode"),
+        )
+
+        self.cmb_device = QComboBox()
+        self._populate_device_combo(self.cfg.decode_device)
+        self.cmb_device.setMaximumWidth(460)
+        self.cmb_device.currentIndexChanged.connect(self._update_auto_worker_label)
+        adv_form.addRow(
+            self._aligned_label("Processing Hardware:", adv_label_w),
+            self._with_info(self.cmb_device, "decode_device"),
+        )
+
+        self.cmb_workers = QComboBox()
+        self.cmb_workers.addItem("Auto (Standard — 2 workers)", 0)
+        self.cmb_workers.addItem("1 worker (Lightest background load)", 1)
+        self.cmb_workers.addItem("2 workers (Balanced)", 2)
+        self.cmb_workers.addItem("4 workers (Fastest)", 4)
+        self.cmb_workers.setMaximumWidth(360)
+        self._update_auto_worker_label()
+        self._update_app_hw_summary_label()
+        self.cmb_workers.setToolTip(
+            "Turbo mode ignores the parallel decode worker count; this setting applies only to Accurate mode."
+        )
+        adv_form.addRow(
+            self._aligned_label("Parallel Decode Workers:", adv_label_w),
+            self._with_info(self.cmb_workers, "decode_workers"),
+        )
+
+        self.sp_fps = QDoubleSpinBox()
+        self.sp_fps.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.sp_fps.setRange(0.5, 4.0)
+        self.sp_fps.setSingleStep(0.5)
+        self.sp_fps.setSuffix(" fps")
+        self.sp_fps.setMaximumWidth(120)
+        self.sp_fps.setToolTip("Turbo mode ignores the Accurate Mode sample rate.")
+        fps_wrap, fps_down, fps_up = self._with_step_controls(self.sp_fps)
+        self._fps_step_btns = (fps_down, fps_up)
+        adv_form.addRow(
+            self._aligned_label("Accurate Mode Sample Rate:", adv_label_w),
+            self._with_info(fps_wrap, "fps"),
+        )
+
+        self.sp_merge = QSpinBox()
+        self.sp_merge.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.sp_merge.setRange(5, 120)
+        self.sp_merge.setSuffix(" s")
+        self.sp_merge.setMaximumWidth(120)
+        merge_wrap, _, _ = self._with_step_controls(self.sp_merge)
+        adv_form.addRow(
+            self._aligned_label("Fight Merge Gap (no overlap):", adv_label_w),
+            self._with_info(merge_wrap, "merge_gap"),
+        )
+
+        self.sp_idle = QSpinBox()
+        self.sp_idle.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.sp_idle.setRange(20, 900)
+        self.sp_idle.setSuffix(" s")
+        self.sp_idle.setMaximumWidth(120)
+        idle_wrap, _, _ = self._with_step_controls(self.sp_idle)
+        adv_form.addRow(
+            self._aligned_label("Wait After Game Closes (Idle Cooldown):", adv_label_w),
+            self._with_info(idle_wrap, "idle_sec"),
+        )
+
+        sc_lay.addWidget(self.btn_app_advanced)
+        sc_lay.addWidget(self.app_advanced_box)
+
+        self._apply_settings_to_ui(self.cfg, autostart=is_autostart_enabled())
+
+        sc_lay.addSpacing(14)
+        self.steam_card = self._build_steam_recording_card()
+        sc_lay.addWidget(self.steam_card)
+        sc_lay.addStretch(1)
+        scroll.setWidget(scroll_content)
+        outer.addWidget(scroll, 1)
+
+        save_row = QHBoxLayout()
+        save_row.setSpacing(10)
+        btn_save = QPushButton("Save App Settings")
+        btn_save.setObjectName("PrimaryBtn")
+        btn_save.clicked.connect(self._save_settings)
+        self.btn_reset_defaults = QPushButton("Reset to Recommended")
+        self.btn_reset_defaults.setToolTip(
+            "Reset scan, timing, hardware, and tray settings to recommended defaults for your PC (keeps your folder paths)."
+        )
+        self.btn_reset_defaults.clicked.connect(self._reset_settings_to_defaults)
+        self.btn_run_setup = QPushButton("Run Setup Guide...")
+        self.btn_run_setup.setToolTip("Open the Steam recordings folder setup & validation popup.")
+        self.btn_run_setup.clicked.connect(self._run_setup_guide)
+        self.settings_status = QLabel("")
+        self.settings_status.setObjectName("SettingsStatus")
+        save_row.addWidget(btn_save)
+        save_row.addWidget(self.btn_reset_defaults)
+        save_row.addWidget(self.btn_run_setup)
+        save_row.addWidget(self.settings_status, 1)
+        outer.addLayout(save_row)
+        self._connect_settings_status_clearers()
+        self._update_speed_dependent_controls()
+        return tab
+
+    def _build_steam_recording_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("SteamCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        title = QLabel("Steam Game Recording")
+        title.setStyleSheet("font-size: 14px; font-weight: 700; background: transparent;")
+        self.lbl_steam_status = QLabel("Checking Steam...")
+        self.lbl_steam_status.setObjectName("SteamStatusBadge")
+        self.lbl_steam_status.setProperty("steamState", "unknown")
+        self.btn_steam_recommend = QPushButton("Use Recommended for My PC")
+        self.btn_steam_recommend.setToolTip(
+            "Fill Steam Game Recording settings with optimal values based on your detected GPU, CPU, RAM, screen, and free disk space."
+        )
+        self.btn_steam_recommend.clicked.connect(self._fill_recommended_steam_settings)
+        hdr.addWidget(title)
+        hdr.addWidget(self.lbl_steam_status)
+        hdr.addStretch(1)
+        hdr.addWidget(self.btn_steam_recommend)
+        lay.addLayout(hdr)
+
+        self.lbl_hw_summary = QLabel("")
+        self.lbl_hw_summary.setObjectName("MutedHint")
+        self.lbl_hw_summary.setWordWrap(True)
+        lay.addWidget(self.lbl_hw_summary)
+
+        self.lbl_steam_gate = QLabel("")
+        self.lbl_steam_gate.setObjectName("SteamGateLabel")
+        self.lbl_steam_gate.setProperty("gateState", "unavailable")
+        self.lbl_steam_gate.setWordWrap(True)
+        lay.addWidget(self.lbl_steam_gate)
+
+        steam_label_w = 175
+        form = QFormLayout()
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._steam_basic_form = form
+
+        # --- Bare-Minimum Basic Steam Recording Settings (always shown) ---
+        self.cmb_steam_account = QComboBox()
+        self.cmb_steam_account.setMaximumWidth(460)
+        self.cmb_steam_account.currentIndexChanged.connect(self._on_steam_account_changed)
+        self._steam_account_field = self._with_info(self.cmb_steam_account, "steam_account")
+        form.addRow(
+            self._aligned_label("Steam Account:", steam_label_w),
+            self._steam_account_field,
+        )
+
+        self.cmb_steam_mode = QComboBox()
+        for m_val in (MODE_BACKGROUND, MODE_MANUAL, MODE_OFF):
+            self.cmb_steam_mode.addItem(MODE_LABELS[m_val], m_val)
+        self.cmb_steam_mode.setMaximumWidth(460)
+        self.cmb_steam_mode.currentIndexChanged.connect(self._update_steam_dependent_controls)
+        form.addRow(
+            self._aligned_label("Recording Mode:", steam_label_w),
+            self._with_info(self.cmb_steam_mode, "steam_mode"),
+        )
+
+        self.sp_steam_minutes = QSpinBox()
+        self.sp_steam_minutes.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.sp_steam_minutes.setRange(MIN_BACKGROUND_MINUTES, 9999)
+        self.sp_steam_minutes.setSingleStep(15)
+        self.sp_steam_minutes.setSuffix(" min")
+        self.sp_steam_minutes.setMaximumWidth(130)
+        min_wrap, min_down, min_up = self._with_step_controls(self.sp_steam_minutes)
+        self._steam_min_step_btns = (min_down, min_up)
+        form.addRow(
+            self._aligned_label("Background Length:", steam_label_w),
+            self._with_info(min_wrap, "steam_minutes"),
+        )
+
+        self.cb_steam_reenable_apex = QCheckBox(
+            "Apex Legends is disabled in Steam's per-game settings — check to re-enable recording for Apex"
+        )
+        self.cb_steam_reenable_apex.setVisible(False)
+        form.addRow("", self.cb_steam_reenable_apex)
+
+        lay.addLayout(form)
+
+        # --- Advanced Steam Recording Settings (collapsed by default) ---
+        self.btn_steam_advanced, self.steam_advanced_box, sadv_form = self._make_advanced_drawer(
+            "Advanced Steam Recording Settings  (Quality, Resolution, FPS, H.265/H.264 Codec, Audio & Mic, Recording Folder)",
+            "Hide Advanced Steam Recording Settings",
+        )
+        sadv_label_w = steam_label_w - 14
+
+        self.cmb_steam_quality = QComboBox()
+        for q_key, q_label in QUALITY_PRESETS:
+            self.cmb_steam_quality.addItem(q_label, q_key)
+        self.cmb_steam_quality.setMaximumWidth(300)
+        sadv_form.addRow(
+            self._aligned_label("Video Quality:", sadv_label_w),
+            self._with_info(self.cmb_steam_quality, "steam_quality"),
+        )
+
+        self.cmb_steam_height = QComboBox()
+        for h_val, h_label in VIDEO_MAX_HEIGHTS:
+            self.cmb_steam_height.addItem(h_label, h_val)
+        self.cmb_steam_height.setMaximumWidth(300)
+        sadv_form.addRow(
+            self._aligned_label("Max Video Height:", sadv_label_w),
+            self._with_info(self.cmb_steam_height, "steam_height"),
+        )
+
+        self.cmb_steam_fps = QComboBox()
+        for fps_val in reversed(MAX_FPS_OPTIONS):
+            self.cmb_steam_fps.addItem(f"{fps_val} fps", fps_val)
+        self.cmb_steam_fps.setMaximumWidth(180)
+        sadv_form.addRow(
+            self._aligned_label("Max Frame Rate:", sadv_label_w),
+            self._with_info(self.cmb_steam_fps, "steam_fps"),
+        )
+
+        self.cb_steam_hw_encode = QCheckBox("Use GPU Hardware Encoding (Recommended — lowest FPS impact)")
+        self.cb_steam_hw_encode.toggled.connect(self._update_steam_dependent_controls)
+        sadv_form.addRow(
+            self._aligned_label("Video Encoder:", sadv_label_w),
+            self._with_info(self.cb_steam_hw_encode, "steam_hw_encode"),
+        )
+
+        self.cmb_steam_codec = QComboBox()
+        self.cmb_steam_codec.addItem("H.265 / HEVC (Smaller files — requires GPU encoding)", "h265")
+        self.cmb_steam_codec.addItem("H.264 (Widest compatibility)", "h264")
+        self.cmb_steam_codec.setMaximumWidth(400)
+        sadv_form.addRow(
+            self._aligned_label("Video Codec:", sadv_label_w),
+            self._with_info(self.cmb_steam_codec, "steam_codec"),
+        )
+
+        self.cmb_steam_audio = QComboBox()
+        for a_val, a_label in AUDIO_OPTIONS:
+            self.cmb_steam_audio.addItem(a_label, a_val)
+        self.cmb_steam_audio.setMaximumWidth(400)
+        sadv_form.addRow(
+            self._aligned_label("Audio Source:", sadv_label_w),
+            self._with_info(self.cmb_steam_audio, "steam_audio"),
+        )
+
+        mic_row = QHBoxLayout()
+        mic_row.setSpacing(14)
+        self.cb_steam_mic = QCheckBox("Record Microphone")
+        self.cb_steam_mic.toggled.connect(self._update_steam_dependent_controls)
+        self.cb_steam_mic_mono = QCheckBox("Force Mono")
+        self.cb_steam_mic_agc = QCheckBox("Auto Gain Control")
+        mic_row.addWidget(self.cb_steam_mic)
+        mic_row.addWidget(self.cb_steam_mic_mono)
+        mic_row.addWidget(self.cb_steam_mic_agc)
+        sadv_form.addRow(
+            self._aligned_label("Microphone:", sadv_label_w),
+            self._with_info(mic_row, "steam_mic"),
+        )
+
+        self.cmb_steam_export_codec = QComboBox()
+        for ec_val, ec_label in EXPORT_CODEC_OPTIONS:
+            self.cmb_steam_export_codec.addItem(ec_label, ec_val)
+        self.cmb_steam_export_codec.setMaximumWidth(320)
+        sadv_form.addRow(
+            self._aligned_label("Steam Clip Export Codec:", sadv_label_w),
+            self._with_info(self.cmb_steam_export_codec, "steam_export_codec"),
+        )
+
+        srec_row = QHBoxLayout()
+        self.ed_steam_rec_dir = QLineEdit()
+        self.ed_steam_rec_dir.setPlaceholderText("Steam default (userdata\\<account>\\gamerecordings)")
+        btn_srec_browse = QPushButton("Browse...")
+        btn_srec_browse.clicked.connect(self._browse_steam_rec_dir)
+        btn_srec_default = QPushButton("Use Default")
+        btn_srec_default.setToolTip("Clear custom folder so Steam uses its default userdata gamerecordings folder.")
+        btn_srec_default.clicked.connect(self._reset_steam_rec_dir)
+        self._steam_rec_btns = (btn_srec_browse, btn_srec_default)
+        srec_row.addWidget(self.ed_steam_rec_dir, 1)
+        srec_row.addWidget(btn_srec_browse)
+        srec_row.addWidget(btn_srec_default)
+        sadv_form.addRow(
+            self._aligned_label("Steam Recordings Folder:", sadv_label_w),
+            self._with_info(srec_row, "steam_rec_dir", stretch_after=False),
+        )
+
+        lay.addWidget(self.btn_steam_advanced)
+        lay.addWidget(self.steam_advanced_box)
+
+        # Keep folder-sync option visible outside the Advanced drawer so Apply never silently changes watched folder
+        self.cb_sync_clipper_dir = QCheckBox("Also update Apex Clipper's Steam Recordings Folder if Steam's folder changed")
+        self.cb_sync_clipper_dir.setChecked(True)
+        lay.addWidget(self.cb_sync_clipper_dir)
+
+        # Mark Steam form dirty on user changes
+        for w in (
+            self.cmb_steam_mode,
+            self.sp_steam_minutes,
+            self.cmb_steam_quality,
+            self.cmb_steam_height,
+            self.cmb_steam_fps,
+            self.cb_steam_hw_encode,
+            self.cmb_steam_codec,
+            self.cmb_steam_audio,
+            self.cb_steam_mic,
+            self.cb_steam_mic_mono,
+            self.cb_steam_mic_agc,
+            self.cmb_steam_export_codec,
+            self.ed_steam_rec_dir,
+            self.cb_steam_reenable_apex,
+        ):
+            for sig_name in ("currentIndexChanged", "valueChanged", "textChanged", "toggled"):
+                sig = getattr(w, sig_name, None)
+                if sig is not None:
+                    sig.connect(self._on_steam_field_edited)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(10)
+        self.btn_steam_apply = QPushButton("Apply to Steam Config")
+        self.btn_steam_apply.setObjectName("SteamApplyBtn")
+        self.btn_steam_apply.setEnabled(False)
+        self.btn_steam_apply.clicked.connect(self._apply_steam_recording_settings)
+        self.lbl_steam_feedback = QLabel("")
+        self.lbl_steam_feedback.setWordWrap(True)
+        self.lbl_steam_feedback.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        act_row.addWidget(self.btn_steam_apply)
+        act_row.addWidget(self.lbl_steam_feedback, 1)
+        lay.addLayout(act_row)
+
+        caveat = QLabel(
+            "Safety: Changes only write to localconfig.vdf while Steam is completely closed, save a backup first, "
+            "and take effect on next Steam launch. Changing the folder applies to new recordings (existing files are not moved)."
+        )
+        caveat.setObjectName("MutedHint")
+        caveat.setWordWrap(True)
+        lay.addWidget(caveat)
+
+        return card
+
+    def _with_step_controls(self, spin: QAbstractSpinBox) -> tuple[QWidget, QPushButton, QPushButton]:
+        wrap = QWidget()
+        wrap.setObjectName("FieldWrap")
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        btn_down = QPushButton("−")
+        btn_down.setObjectName("StepControlBtn")
+        btn_down.setFixedSize(30, 30)
+        btn_down.setToolTip("Decrease value")
+        btn_down.clicked.connect(lambda _checked=False, target=spin: target.stepDown())
+        btn_up = QPushButton("+")
+        btn_up.setObjectName("StepControlBtn")
+        btn_up.setFixedSize(30, 30)
+        btn_up.setToolTip("Increase value")
+        btn_up.clicked.connect(lambda _checked=False, target=spin: target.stepUp())
+        row.addWidget(btn_down)
+        row.addWidget(spin)
+        row.addWidget(btn_up)
+        return wrap, btn_down, btn_up
+
+    def _connect_settings_status_clearers(self) -> None:
+        widgets = (
+            self.cb_allow_hw_detect,
+            self.ed_rec_dir,
+            self.ed_out_dir,
+            self.cmb_speed,
+            self.cmb_device,
+            self.cmb_workers,
+            self.sp_pre,
+            self.sp_post,
+            self.sp_merge,
+            self.sp_idle,
+            self.sp_fps,
+            self.cb_autostart,
+            self.cb_notify,
+            self.cb_min_tray,
+        )
+        for widget in widgets:
+            for signal_name in ("textChanged", "currentIndexChanged", "valueChanged", "toggled"):
+                signal = getattr(widget, signal_name, None)
+                if signal is not None:
+                    signal.connect(lambda *_args: self.settings_status.clear())
+
+    def _update_speed_dependent_controls(self, _index: int = -1) -> None:
+        turbo = self.cmb_speed.currentData() == "turbo"
+        self.sp_fps.setEnabled(not turbo)
+        for btn in getattr(self, "_fps_step_btns", ()):
+            btn.setEnabled(not turbo)
+        self.cmb_workers.setEnabled(not turbo)
+
+    def _populate_device_combo(self, selected_key: str) -> None:
+        allow_probe = self.cb_allow_hw_detect.isChecked()
+        self.cmb_device.blockSignals(True)
+        try:
+            self.cmb_device.clear()
+            for dev_key, dev_label in detect_video_devices(allow_hardware_probe=allow_probe):
+                self.cmb_device.addItem(dev_label, dev_key)
+            if self.cmb_device.findData(selected_key) < 0:
+                self.cmb_device.addItem(f"Custom ({selected_key})", selected_key)
+            idx = self.cmb_device.findData(selected_key)
+            self.cmb_device.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.cmb_device.blockSignals(False)
+
+    def _update_app_hw_summary_label(self) -> None:
+        if self.cb_allow_hw_detect.isChecked():
+            hw = detect_hardware(self.ed_rec_dir.text().strip() or self.cfg.recordings_dir if hasattr(self, "ed_rec_dir") else self.cfg.recordings_dir)
+            rec = recommend_app_defaults(hw)
+            self.lbl_app_hw_summary.setText(
+                f"Recommended for your PC: {rec['summary']}  ·  Detected: {hw.short_summary()} "
+                "(local in memory only — click 'Reset to Recommended' or 'Save App Settings' to apply)."
+            )
+        else:
+            self.lbl_app_hw_summary.setText(
+                "Local hardware check is OFF — using standard safe defaults (Accurate · Auto GPU · 2 workers · 1 fps). "
+                "Enable above if you want Apex Clipper to suggest defaults for your GPU, CPU, RAM, and screen."
+            )
+
+    def _on_hw_permission_toggled(self, checked: bool) -> None:
+        cur_dev = str(self.cmb_device.currentData() or self.cfg.decode_device or "auto")
+        if not checked:
+            clear_hardware_cache()
+            if cur_dev.lower().startswith("d3d11va:"):
+                cur_dev = "auto"
+            self.cfg.allow_hardware_detection = False
+            self.cfg.decode_device = cur_dev
+            save_config(self.cfg)
+            if hasattr(self, "worker"):
+                self.worker.update_config(self.cfg)
+        self._populate_device_combo(cur_dev)
+        self._update_auto_worker_label()
+        self._update_app_hw_summary_label()
+        if hasattr(self, "lbl_hw_summary"):
+            self._update_hardware_summary_label(self._selected_steam_account())
+
+    def _update_auto_worker_label(self, _index: int = -1) -> None:
+        if self.cb_allow_hw_detect.isChecked():
+            dev = str(self.cmb_device.currentData() or "auto")
+            auto_w = recommend_auto_decode_workers(detect_hardware(), dev)
+            self.cmb_workers.setItemText(
+                0, f"Auto (Recommended for your PC — {auto_w} worker{'s' if auto_w != 1 else ''})"
+            )
+        else:
+            self.cmb_workers.setItemText(0, "Auto (Standard — 2 workers)")
+
+    def _setup_player(self) -> None:
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.audio.setVolume(self.vol_slider.value() / 100.0)
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(self.video_widget)
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.errorOccurred.connect(self._on_player_error)
+
+    def _setup_tray(self) -> None:
+        self._tray_message_opens_clips = False
+        self.tray = QSystemTrayIcon(self.app_icon, self)
+        self.tray.setToolTip("Apex Clipper — Watching")
+
+        menu = QMenu(self)
+        act_open = QAction("Open Apex Clipper", self)
+        act_open.triggered.connect(self.restore_window)
+        act_sessions = QAction("Scan Sessions...", self)
+        act_sessions.triggered.connect(self._open_sessions_from_tray)
+        act_folder = QAction("Open Clips Folder", self)
+        act_folder.triggered.connect(self._open_clips_folder)
+        self.tray_pause_action = QAction("Turn Auto-Watch OFF", self)
+        self.tray_pause_action.triggered.connect(self._toggle_pause)
+        act_quit = QAction("Quit", self)
+        act_quit.triggered.connect(self.quit_app)
+
+        menu.addAction(act_open)
+        menu.addAction(act_sessions)
+        menu.addAction(act_folder)
+        menu.addAction(self.tray_pause_action)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
+        self.tray.show()  # Register the icon even if Windows Explorer is still starting.
+
+    def _setup_shortcuts(self) -> None:
+        def _can_use_player_shortcut() -> bool:
+            if self.tabs.currentIndex() != 0 or self._current_clip is None:
+                return False
+            fw = QApplication.focusWidget()
+            return not isinstance(fw, (QLineEdit, QAbstractSpinBox))
+
+        sc_play = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        sc_play.activated.connect(lambda: self._toggle_play() if _can_use_player_shortcut() else None)
+        sc_back = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
+        sc_back.activated.connect(lambda: self._seek_relative(-5000) if _can_use_player_shortcut() else None)
+        sc_fwd = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
+        sc_fwd.activated.connect(lambda: self._seek_relative(5000) if _can_use_player_shortcut() else None)
+
+    # ---------- Window / Tray Lifecycle ----------
+    def set_instance_server(self, server) -> None:
+        self._instance_server = server
+
+    def restore_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _toggle_theme(self) -> None:
+        self.cfg.theme = "light" if self.cfg.theme == "dark" else "dark"
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(LIGHT_STYLESHEET if self.cfg.theme == "light" else DARK_STYLESHEET)
+        self.btn_theme.setText("Dark" if self.cfg.theme == "light" else "Light")
+        status_colors = {
+            "✓ Cached": "#15803d" if self.cfg.theme == "light" else "#22c55e",
+            "◐ New chunks": "#a16207" if self.cfg.theme == "light" else "#f59e0b",
+            "● Unscanned": "#64748b" if self.cfg.theme == "light" else "#94a3b8",
+        }
+        for row in range(self.session_table.rowCount()):
+            item = self.session_table.item(row, 4)
+            if item is not None:
+                for prefix, color in status_colors.items():
+                    if item.text().startswith(prefix):
+                        item.setForeground(QColor(color))
+                        break
+        save_config(self.cfg)
+
+    def _on_tray_message_clicked(self) -> None:
+        self.restore_window()
+        if self._tray_message_opens_clips:
+            self._open_clips_tab()
+
+    def _open_sessions_tab(self) -> None:
+        self.refresh_sessions()
+        self.tabs.setCurrentIndex(1)
+
+    def _open_clips_tab(self) -> None:
+        self._last_scan_new_clips = 0
+        self.btn_watch_new_clips.setVisible(False)
+        self.refresh_clips(select_newest=True)
+        self.tabs.setCurrentIndex(0)
+        self._update_step_guide()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._initial_ui_loaded:
+            self._initial_ui_loaded = True
+            self.refresh_clips()
+            self.refresh_sessions()
+            self.refresh_steam_recording_status()
+        self._sync_steam_watch_timer()
+
+    def hideEvent(self, event) -> None:
+        self._steam_watch_timer.stop()
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_steam_watch_timer()
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index != 0 and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        if index == 0 and self._last_scan_new_clips > 0:
+            self._last_scan_new_clips = 0
+            self.btn_watch_new_clips.setVisible(False)
+            self._update_step_guide()
+        if index == 2:
+            self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
+        self._sync_steam_watch_timer()
+
+    def _sync_steam_watch_timer(self) -> None:
+        should_run = self.isVisible() and not self.isMinimized() and self.tabs.currentIndex() == 2 and not self._quitting
+        if should_run:
+            if not self._steam_watch_timer.isActive():
+                self._steam_watch_timer.start()
+        else:
+            self._steam_watch_timer.stop()
+
+    def _open_sessions_from_tray(self) -> None:
+        self.restore_window()
+        self._open_sessions_tab()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+            QSystemTrayIcon.ActivationReason.Trigger,
+        ):
+            self.restore_window()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._steam_watch_timer.stop()
+        if not self._quitting and self.cfg.minimize_to_tray and QSystemTrayIcon.isSystemTrayAvailable():
+            # Release open MP4 handles and decoder buffers while hidden in the tray
+            self.player.stop()
+            self.player.setSource(QUrl())
+            if self.isVisible() and not self.cfg.tray_hint_shown:
+                self._show_tray_hint()
+            self.hide()
+            event.ignore()
+            return
+        self.quit_app()
+        event.accept()
+
+    def _show_tray_hint(self) -> None:
+        title = "Apex Clipper is still running"
+        message = (
+            "Click the Apex Clipper icon near the Windows clock to reopen it. "
+            "If it is hidden, click the arrow next to the clock. Right-click the icon and choose Quit to exit."
+        )
+        self._tray_message_opens_clips = False
+        if QSystemTrayIcon.supportsMessages():
+            self.tray.showMessage(title, message, self.app_icon, 10000)
+        else:
+            QMessageBox.information(self, title, message)
+        self.cfg.tray_hint_shown = True
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            logger.warning("Could not remember the system tray hint: %s", exc)
+
+    def shutdown_for_quit(self) -> None:
+        """Idempotent cleanup called both by quit_app() and QApplication.aboutToQuit."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._quitting = True
+        if self._volume_save_timer.isActive():
+            self._volume_save_timer.stop()
+            self._save_player_volume()
+        self._steam_watch_timer.stop()
+        self._flush_clip_durations()
+        try:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        except Exception:
+            pass
+        self._shutdown_worker()
+        t = self._thumb_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        if self._instance_server is not None:
+            try:
+                self._instance_server.close()
+            except Exception:
+                pass
+            self._instance_server = None
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+
+    def quit_app(self) -> None:
+        if self._quitting:
+            return
+        self.shutdown_for_quit()
+        QApplication.quit()
+
+    def _shutdown_worker(self) -> None:
+        if self.worker.isRunning():
+            self.worker.stop()
+            terminate_active_ffmpeg(force_kill=True)
+            self.worker.wait(6000)
+        else:
+            terminate_active_ffmpeg(force_kill=True)
+
+    # ---------- Sessions Tab & Cache ----------
+    def _choose_session_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Choose Steam Recordings or Clip Folder",
+            self._session_source_dir,
+        )
+        if chosen:
+            self._session_source_dir = chosen
+            self.ed_session_dir.setText(chosen)
+            self._last_scan_new_clips = 0
+            self.btn_watch_new_clips.setVisible(False)
+            self.refresh_sessions()
+            self.session_feedback.setText(
+                f"Loaded {len(self._discovered_sessions)} Apex session(s). Click any row to select it."
+            )
+
+    def refresh_sessions(self) -> None:
+        checked_ids = {
+            self._discovered_sessions[row].session_id
+            for row in range(self.session_table.rowCount())
+            if self.session_table.item(row, 0) is not None
+            and self.session_table.item(row, 0).checkState() == Qt.CheckState.Checked
+            and row < len(self._discovered_sessions)
+        }
+        self.session_table.blockSignals(True)
+        self.session_table.setRowCount(0)
+        self._discovered_sessions = discover_sessions_in_path(Path(self._session_source_dir))
+        cache = SessionCache(Path(self.cfg.output_dir))
+
+        for row, sess in enumerate(self._discovered_sessions):
+            self.session_table.insertRow(row)
+            st = cache.status(sess)
+            cached = cache.get(sess.session_id)
+
+            c0 = QTableWidgetItem(f"{_format_session_date(sess)}  ({sess.session_id})")
+            c0.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+            c0.setCheckState(
+                Qt.CheckState.Checked if sess.session_id in checked_ids else Qt.CheckState.Unchecked
+            )
+            c0.setData(Qt.ItemDataRole.UserRole, row)
+
+            if sess.kind == "clip":
+                kind_txt = "Saved Clip"
+            elif sess.session_id.startswith("fg_"):
+                kind_txt = "Manual"
+            else:
+                kind_txt = "Background"
+            c1 = QTableWidgetItem(kind_txt)
+            c2 = QTableWidgetItem(f"{sess.duration_sec / 60:.1f} min")
+            c3 = QTableWidgetItem(f"{sess.size_mb:.0f} MB")
+
+            if st == "cached":
+                n_clips = cached.clip_count if cached else 0
+                c4 = QTableWidgetItem(f"✓ Cached ({n_clips} clip{'s' if n_clips != 1 else ''})")
+                c4.setForeground(QColor("#15803d" if self.cfg.theme == "light" else "#22c55e"))
+            elif st == "partial":
+                c4 = QTableWidgetItem("◐ New chunks")
+                c4.setForeground(QColor("#a16207" if self.cfg.theme == "light" else "#f59e0b"))
+            else:
+                c4 = QTableWidgetItem("● Unscanned")
+                c4.setForeground(QColor("#64748b" if self.cfg.theme == "light" else "#94a3b8"))
+
+            self.session_table.setItem(row, 0, c0)
+            self.session_table.setItem(row, 1, c1)
+            self.session_table.setItem(row, 2, c2)
+            self.session_table.setItem(row, 3, c3)
+            self.session_table.setItem(row, 4, c4)
+
+        self.session_table.blockSignals(False)
+        self._update_scan_selected_btn()
+
+    def _selected_sessions(self) -> list[SteamSession]:
+        picked: list[SteamSession] = []
+        for row in range(self.session_table.rowCount()):
+            item = self.session_table.item(row, 0)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                picked.append(self._discovered_sessions[row])
+        return picked
+
+    def _update_scan_selected_btn(self) -> None:
+        count = len(self._selected_sessions())
+        self.btn_scan_selected.setText(f"Scan Selected ({count})")
+        busy = self._scan_pending or self._is_scanning or self.worker.is_scanning()
+        self.btn_scan_selected.setEnabled(count > 0 and not busy)
+        self.btn_delete_sessions.setEnabled(count > 0 and not busy)
+        self._update_step_guide()
+
+    def _clear_recent_check_row(self) -> None:
+        self._last_checked_item_row = None
+
+    def _on_session_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            self._last_checked_item_row = item.row()
+            QTimer.singleShot(0, self._clear_recent_check_row)
+        self._update_scan_selected_btn()
+
+    def _on_session_cell_clicked(self, row: int, col: int) -> None:
+        if col == 0 and self._last_checked_item_row == row:
+            self._last_checked_item_row = None
+            return
+        self._last_checked_item_row = None
+        item0 = self.session_table.item(row, 0)
+        if item0 is None:
+            return
+        new_state = (
+            Qt.CheckState.Unchecked
+            if item0.checkState() == Qt.CheckState.Checked
+            else Qt.CheckState.Checked
+        )
+        item0.setCheckState(new_state)
+
+    def _update_step_guide(self) -> None:
+        if len(self.step_labels) != 4:
+            return
+        has_sessions = len(self._discovered_sessions) > 0
+        selected_count = len(self._selected_sessions())
+
+        if self._is_scanning:
+            steps = [
+                ("✓ 1. Folder Ready", "done"),
+                ("✓ 2. Sessions Picked", "done"),
+                ("3. Scanning...", "active"),
+                ("4. Watch in Clips", "pending"),
+            ]
+        elif self._last_scan_new_clips > 0:
+            n = self._last_scan_new_clips
+            steps = [
+                ("✓ 1. Folder Ready", "done"),
+                ("✓ 2. Sessions Picked", "done"),
+                ("✓ 3. Scan Complete", "done"),
+                (f"4. Watch {n} New Clip{'s' if n != 1 else ''}", "active"),
+            ]
+        elif not has_sessions:
+            steps = [
+                ("1. Choose Folder", "active"),
+                ("2. Pick Sessions", "pending"),
+                ("3. Scan Selected", "pending"),
+                ("4. Watch in Clips", "pending"),
+            ]
+        elif selected_count == 0:
+            steps = [
+                ("✓ 1. Folder Ready", "done"),
+                ("2. Pick Sessions", "active"),
+                ("3. Scan Selected", "pending"),
+                ("4. Watch in Clips", "pending"),
+            ]
+        else:
+            steps = [
+                ("✓ 1. Folder Ready", "done"),
+                (f"✓ 2. {selected_count} Picked", "done"),
+                ("3. Click Scan Selected", "active"),
+                ("4. Watch in Clips", "pending"),
+            ]
+
+        for lbl, (text, state) in zip(self.step_labels, steps):
+            lbl.setText(text)
+            if lbl.property("stepState") != state:
+                lbl.setProperty("stepState", state)
+                _repolish(lbl)
+
+    def _select_unscanned_sessions(self) -> None:
+        cache = SessionCache(Path(self.cfg.output_dir))
+        self.session_table.blockSignals(True)
+        for row, sess in enumerate(self._discovered_sessions):
+            item = self.session_table.item(row, 0)
+            if item is not None:
+                is_new = cache.status(sess) != "cached"
+                item.setCheckState(Qt.CheckState.Checked if is_new else Qt.CheckState.Unchecked)
+        self.session_table.blockSignals(False)
+        self._update_scan_selected_btn()
+
+    def _set_all_session_checks(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.session_table.blockSignals(True)
+        for row in range(self.session_table.rowCount()):
+            item = self.session_table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+        self.session_table.blockSignals(False)
+        self._update_scan_selected_btn()
+
+    def _scan_selected_sessions(self) -> None:
+        picked = self._selected_sessions()
+        if not picked:
+            return
+        self._last_scan_new_clips = 0
+        self.btn_watch_new_clips.setVisible(False)
+        self._update_step_guide()
+        force = self.cb_force_rescan.isChecked()
+        self.session_feedback.setText(f"Queued {len(picked)} session(s) for scanning...")
+        self._scan_pending = True
+        self._update_scan_selected_btn()
+        self.worker.request_scan_sessions(picked, force_rescan=force)
+
+    def _toggle_pause_scan(self) -> None:
+        self.worker.toggle_pause_scan()
+
+    def _cancel_scan(self) -> None:
+        self.btn_stop_scan.setEnabled(False)
+        self.btn_pause_scan.setEnabled(False)
+        self.status_label.setText("Stopping scan...")
+        self.session_feedback.setText("Stopping scan...")
+        self.worker.cancel_current_scan()
+
+    def _clear_cache(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Clear Scan Cache",
+            "Clear cached scan history? Exported MP4 clips will NOT be deleted, "
+            "but sessions will appear as Unscanned again.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        SessionCache(Path(self.cfg.output_dir)).clear()
+        self.refresh_sessions()
+        self.session_feedback.setText("Scan cache cleared.")
+
+    def _session_folder_to_delete(self, session: SteamSession) -> Path | None:
+        root = Path(self._session_source_dir)
+        if not root.is_dir():
+            return None
+        try:
+            root_resolved = root.resolve(strict=True)
+        except OSError:
+            return None
+
+        for candidate in (session.folder, *session.folder.parents):
+            if candidate.name != session.session_id:
+                continue
+            if not re.fullmatch(r"(?:bg|fg|clip)_.+", candidate.name):
+                return None
+            if is_reparse_point(candidate) or not candidate.is_dir():
+                return None
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                return None
+            if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+                return None
+            return candidate
+        return None
+
+    @staticmethod
+    def _session_folder_size_and_mtime(folder: Path) -> tuple[int, float]:
+        total_size = 0
+        latest_mtime = 0.0
+        pending = [folder]
+        while pending:
+            current = pending.pop()
+            if is_reparse_point(current):
+                continue
+            current_stat = current.stat(follow_symlinks=False)
+            latest_mtime = max(latest_mtime, current_stat.st_mtime)
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    latest_mtime = max(latest_mtime, entry_stat.st_mtime)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        total_size += entry_stat.st_size
+        return total_size, latest_mtime
+
+    @staticmethod
+    def _format_storage_size(size_bytes: int) -> str:
+        size_mb = size_bytes / (1024 * 1024)
+        return f"{size_mb / 1024:.2f} GB" if size_mb >= 1024 else f"{size_mb:.1f} MB"
+
+    def _delete_selected_sessions(self) -> None:
+        if self._scan_pending or self._is_scanning or self.worker.is_scanning():
+            QMessageBox.warning(
+                self,
+                "Deletion Blocked",
+                "Session folders cannot be deleted while a scan is queued or running. Wait for the scan to finish or stop it first.",
+            )
+            return
+
+        selected = self._selected_sessions()
+        if not selected:
+            return
+
+        validated: list[tuple[SteamSession, Path, int]] = []
+        recent_names: list[str] = []
+        invalid_names: list[str] = []
+        now = time.time()
+        for session in selected:
+            folder = self._session_folder_to_delete(session)
+            if folder is None:
+                invalid_names.append(session.session_id)
+                continue
+            try:
+                size_bytes, latest_mtime = self._session_folder_size_and_mtime(folder)
+            except OSError:
+                invalid_names.append(session.session_id)
+                continue
+            latest_mtime = max(latest_mtime, session.latest_mtime)
+            if now - latest_mtime < 60.0:
+                recent_names.append(session.session_id)
+            else:
+                validated.append((session, folder, size_bytes))
+
+        if recent_names:
+            names = ", ".join(recent_names[:5])
+            if len(recent_names) > 5:
+                names += ", ..."
+            QMessageBox.warning(
+                self,
+                "Active Recording Detected",
+                "Deletion was blocked because these selected session(s) were modified within the last 60 seconds "
+                f"and may still be recording:\n\n{names}",
+            )
+            return
+        if invalid_names:
+            names = ", ".join(invalid_names[:5])
+            if len(invalid_names) > 5:
+                names += ", ..."
+            QMessageBox.warning(
+                self,
+                "Deletion Refused",
+                "Could not verify these selected sessions as real bg_*, fg_*, or clip_* folders "
+                f"inside the current source folder:\n\n{names}",
+            )
+            return
+
+        total_size = sum(size for _, _, size in validated)
+        display_names = [folder.name for _, folder, _ in validated[:5]]
+        if len(validated) > 5:
+            display_names.append("...")
+        listing = "\n".join(display_names)
+        reply = QMessageBox.question(
+            self,
+            "Delete Selected Sessions",
+            f"Move {len(validated)} session folder(s) to the Windows Recycle Bin?\n\n"
+            f"Sessions:\n{listing}\n\n"
+            f"Estimated space freed: {self._format_storage_size(total_size)}\n\n"
+            "Exported MP4 highlight clips will NOT be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self._scan_pending or self._is_scanning or self.worker.is_scanning():
+            QMessageBox.warning(
+                self,
+                "Deletion Blocked",
+                "A scan started while waiting for confirmation. Deletion was cancelled.",
+            )
+            return
+
+        cache = SessionCache(Path(self.cfg.output_dir))
+        moved_count = 0
+        failures: list[str] = []
+        for session, folder, _size in validated:
+            # Re-verify folder safety & 60s active-recording guard right before trashing (closes modal TOCTOU window)
+            rechecked = self._session_folder_to_delete(session)
+            if rechecked is None or rechecked != folder:
+                failures.append(f"{folder.name}: folder changed or failed safety check before deletion")
+                continue
+            try:
+                _, cur_mtime = self._session_folder_size_and_mtime(folder)
+            except OSError as exc:
+                failures.append(f"{folder.name}: could not re-verify folder ({exc})")
+                continue
+            if time.time() - max(cur_mtime, session.latest_mtime) < 60.0:
+                failures.append(f"{folder.name}: active recording detected after confirmation; skipped")
+                continue
+            try:
+                moved = QFile.moveToTrash(str(folder))
+            except OSError as exc:
+                failures.append(f"{folder.name}: could not move to Recycle Bin ({exc})")
+                continue
+            if not moved:
+                failures.append(f"{folder.name}: could not move to Recycle Bin")
+                continue
+            moved_count += 1
+            try:
+                cache.remove(session.session_id)
+            except OSError as exc:
+                failures.append(f"{folder.name}: folder moved, but cache cleanup failed ({exc})")
+
+        self.refresh_sessions()
+        if failures:
+            QMessageBox.warning(
+                self,
+                "Some Sessions Were Not Deleted",
+                f"Moved {moved_count} of {len(validated)} session folder(s) to the Recycle Bin.\n\n"
+                + "\n".join(failures),
+            )
+        else:
+            self.session_feedback.setText(
+                f"Moved {moved_count} session folder(s) to the Recycle Bin. Exported MP4 clips were kept."
+            )
+
+    # ---------- Clip Gallery & Playback ----------
+    def refresh_clips(self, *, select_newest: bool = False) -> None:
+        self._flush_clip_durations()
+        self._thumb_epoch += 1
+        out_dir = Path(self.cfg.output_dir)
+        mp4_entries: list[tuple[Path, int, float]] = []
+        if out_dir.is_dir():
+            try:
+                for p in out_dir.glob("*.mp4"):
+                    if p.name.startswith(".") or is_reparse_point(p):
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if p.is_file():
+                        mp4_entries.append((p, st.st_size, st.st_mtime))
+                mp4_entries.sort(key=lambda item: item[2], reverse=True)
+            except OSError as exc:
+                logger.warning("Failed listing clips in %s: %s", out_dir, exc)
+                mp4_entries = []
+
+        prev_path = str(self._current_clip) if self._current_clip and not select_newest else None
+        self.clip_list.clear()
+        self._clip_items.clear()
+
+        self.clip_count_label.setText(f"Clips ({len(mp4_entries)})")
+        self.empty_panel.setVisible(len(mp4_entries) == 0)
+        self.clip_list.setVisible(len(mp4_entries) > 0)
+
+        thumbs_dir = out_dir / ".thumbs"
+        self._clip_durations = self._load_clip_durations(thumbs_dir / "durations.json")
+        to_generate: list[tuple[Path, Path, bool]] = []
+
+        selected_row = 0
+        for idx, (mp4, size_bytes, mtime) in enumerate(mp4_entries):
+            thumb_p = thumbs_dir / f"{mp4.stem}.jpg"
+            duration = self._clip_durations.get(mp4.name)
+            item = QListWidgetItem(_format_clip_label(mp4, duration, size_bytes=size_bytes, mtime=mtime))
+            item.setData(Qt.ItemDataRole.UserRole, str(mp4))
+            has_thumb = _is_cached_thumbnail(thumb_p)
+            if has_thumb:
+                item.setIcon(QIcon(QPixmap(str(thumb_p))))
+            if (not has_thumb or duration is None) and str(mp4) not in self._failed_thumb_keys:
+                to_generate.append((mp4, thumb_p, not has_thumb))
+            self.clip_list.addItem(item)
+            self._clip_items[str(mp4)] = item
+            if prev_path and str(mp4) == prev_path:
+                selected_row = idx
+
+        if mp4_entries:
+            self._suppress_autoplay = True
+            try:
+                self.clip_list.setCurrentRow(selected_row)
+            finally:
+                self._suppress_autoplay = False
+        else:
+            self._current_clip = None
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self._sync_player_view()
+            self.now_playing_label.setText("No clips found")
+        self._update_clip_actions_enabled()
+
+        if to_generate:
+            self._enqueue_thumbs(to_generate)
+
+    def _update_clip_actions_enabled(self) -> None:
+        has_clip = self._current_clip is not None
+        for w in (self.btn_play, self.seek_slider, self.btn_reveal, self.btn_external, self.btn_delete):
+            w.setEnabled(has_clip)
+
+    def _enqueue_thumbs(self, pairs: list[tuple[Path, Path, bool]]) -> None:
+        added = False
+        epoch = self._thumb_epoch
+        with self._thumb_lock:
+            for mp4, thumb_p, need_thumbnail in pairs:
+                key = (epoch, mp4)
+                if key not in self._thumb_inflight:
+                    self._thumb_inflight.add(key)
+                    self._thumb_queue.put((epoch, mp4, thumb_p, need_thumbnail))
+                    added = True
+            if added and (self._thumb_thread is None or not self._thumb_thread.is_alive()):
+                self._thumb_thread = threading.Thread(target=self._thumb_worker_loop, daemon=True)
+                self._thumb_thread.start()
+
+    def _thumb_worker_loop(self) -> None:
+        idle_ticks = 0
+        while not self._quitting:
+            try:
+                epoch, mp4, thumb_p, need_thumbnail = self._thumb_queue.get(timeout=0.5)
+                idle_ticks = 0
+            except queue.Empty:
+                idle_ticks += 1
+                # Exit cleanly after 5s idle (restarted on demand by _enqueue_thumbs) -> 0 idle wakeups
+                if idle_ticks >= 10:
+                    with self._thumb_lock:
+                        if self._thumb_queue.empty():
+                            self._thumb_thread = None
+                            return
+                continue
+            try:
+                if self._quitting or epoch != self._thumb_epoch or not mp4.exists():
+                    continue
+                dur = probe_duration_sec(mp4)
+                result: Path | None = thumb_p if not need_thumbnail else None
+                if need_thumbnail:
+                    seek = min(15.0, max(0.5, dur * 0.35)) if dur > 0 else 15.0
+                    result = extract_thumbnail(mp4, thumb_p, seek_sec=seek)
+                if not self._quitting and epoch == self._thumb_epoch:
+                    self._thumb_ready.emit(epoch, str(mp4), str(result) if result is not None else "", dur)
+            except Exception as exc:
+                logger.warning("Thumbnail worker error for %s: %s", mp4, exc)
+            finally:
+                with self._thumb_lock:
+                    self._thumb_inflight.discard((epoch, mp4))
+
+    def _schedule_clip_durations_save(self, thumbs_dir: Path) -> None:
+        self._pending_dur_save_dir = thumbs_dir
+        self._dur_save_timer.start()
+
+    def _flush_clip_durations(self) -> None:
+        if self._dur_save_timer.isActive():
+            self._dur_save_timer.stop()
+        target_dir = self._pending_dur_save_dir
+        self._pending_dur_save_dir = None
+        if target_dir is not None:
+            self._save_clip_durations(target_dir)
+
+    @staticmethod
+    def _load_clip_durations(path: Path) -> dict[str, float]:
+        if is_reparse_point(path.parent) or is_reparse_point(path):
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        durations: dict[str, float] = {}
+        for name, value in raw.items():
+            try:
+                duration = float(value)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(name, str) and name.lower().endswith(".mp4") and math.isfinite(duration) and duration > 0:
+                durations[name] = duration
+        return durations
+
+    def _save_clip_durations(self, thumbs_dir: Path) -> None:
+        if is_reparse_point(thumbs_dir):
+            return
+        cache_path = thumbs_dir / "durations.json"
+        if is_reparse_point(cache_path):
+            return
+        try:
+            thumbs_dir.mkdir(parents=True, exist_ok=True)
+            if is_reparse_point(thumbs_dir):
+                return
+            fd, tmp_name = tempfile.mkstemp(prefix=".dur_", suffix=".tmp", dir=str(thumbs_dir))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(self._clip_durations, indent=2))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            logger.warning("Failed to save clip duration cache at %s: %s", cache_path, exc)
+
+    def _on_thumb_ready(self, epoch: int, mp4_str: str, thumb_str: str, dur: float) -> None:
+        if self._quitting or epoch != self._thumb_epoch:
+            return
+        item = self._clip_items.get(mp4_str)
+        p = Path(mp4_str)
+        if not p.exists():
+            return
+        if math.isfinite(dur) and dur > 0:
+            self._clip_durations[p.name] = dur
+            self._schedule_clip_durations_save(p.parent / ".thumbs")
+        elif not thumb_str:
+            self._failed_thumb_keys.add(mp4_str)
+        if item is not None:
+            if thumb_str and _is_cached_thumbnail(Path(thumb_str)):
+                item.setIcon(QIcon(QPixmap(thumb_str)))
+                if self._current_clip == p:
+                    self._sync_player_view()
+            item.setText(_format_clip_label(p, self._clip_durations.get(p.name)))
+
+    def _on_clip_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
+        if current is None:
+            return
+        p = Path(current.data(Qt.ItemDataRole.UserRole))
+        if not p.exists():
+            self._current_clip = None
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self._sync_player_view()
+            self._update_clip_actions_enabled()
+            QTimer.singleShot(0, self.refresh_clips)
+            return
+        if self._suppress_autoplay and self._current_clip == p:
+            self._sync_player_view()
+            self._update_clip_actions_enabled()
+            return
+        self._current_clip = p
+        self.now_playing_label.setText(p.name)
+        self.player.setSource(QUrl.fromLocalFile(str(p)))
+        self._sync_player_view()
+        self._update_clip_actions_enabled()
+        if not self._suppress_autoplay and self.isVisible() and self.tabs.currentIndex() == 0:
+            self.player.play()
+
+    def _toggle_play(self) -> None:
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        elif self._current_clip is not None:
+            if self.player.source().isEmpty():  # Closing to the tray releases the clip.
+                self.player.setSource(QUrl.fromLocalFile(str(self._current_clip)))
+            self.player.play()
+
+    def _sync_player_view(self) -> None:
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
+            item = self._clip_items.get(str(self._current_clip))
+            icon = item.icon() if item is not None else QIcon()
+            sizes = icon.availableSizes()
+            self.clip_poster.setPixmap(icon.pixmap(sizes[0]) if sizes else QPixmap())
+            self.player_stack.setCurrentWidget(self.clip_poster)
+        else:
+            self.player_stack.setCurrentWidget(self.video_widget)
+
+    def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
+        self._sync_player_view()
+        self.btn_play.setText("Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "Play")
+
+    def _on_position_changed(self, pos: int) -> None:
+        if not self._seeking:
+            self.seek_slider.setValue(pos)
+        self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.player.duration())}")
+
+    def _on_duration_changed(self, dur: int) -> None:
+        self.seek_slider.setRange(0, dur)
+        self.time_label.setText(f"{_fmt_ms(self.player.position())} / {_fmt_ms(dur)}")
+
+    def _on_seek_start(self) -> None:
+        self._seeking = True
+
+    def _on_seek_end(self) -> None:
+        self._seeking = False
+        self.player.setPosition(self.seek_slider.value())
+
+    def _on_seek_moved(self, val: int) -> None:
+        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.player.duration())}")
+
+    def _on_seek_clicked(self, val: int) -> None:
+        self.player.setPosition(val)
+        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.player.duration())}")
+
+    def _seek_relative(self, delta_ms: int) -> None:
+        dur = self.player.duration()
+        if dur <= 0:
+            return
+        new_pos = max(0, min(dur, self.player.position() + delta_ms))
+        self.player.setPosition(new_pos)
+        self.seek_slider.setValue(new_pos)
+
+    def _toggle_mute(self) -> None:
+        self.vol_slider.setValue(self.cfg.player_volume if self.cfg.player_muted else 0)
+
+    def _on_volume_changed(self, val: int) -> None:
+        self.audio.setVolume(val / 100.0)
+        self.cfg.player_muted = val == 0
+        if val:
+            self.cfg.player_volume = val
+        self.btn_mute.setText("Unmute" if self.cfg.player_muted else "Mute")
+        self._volume_save_timer.start()
+
+    def _save_player_volume(self) -> None:
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            logger.warning("Failed saving player volume: %s", exc)
+
+    def _on_player_error(self, _err: QMediaPlayer.Error, msg: str) -> None:
+        if msg:
+            self.now_playing_label.setText(f"Playback error: {msg}")
+
+    def _reveal_current_clip(self) -> None:
+        target = self._current_clip
+        if not target or not target.exists() or is_reparse_point(target):
+            return
+        try:
+            resolved = target.resolve()
+            out_root = Path(self.cfg.output_dir).resolve()
+            if not resolved.is_relative_to(out_root) or is_unc_or_device_path(resolved):
+                return
+            _reveal_in_explorer_win32(resolved)
+        except OSError as exc:
+            QMessageBox.warning(self, "Explorer Error", f"Could not reveal clip in Explorer:\n{exc}")
+
+    def _open_external_player(self) -> None:
+        target = self._current_clip
+        if not target or not target.exists() or is_reparse_point(target):
+            return
+        try:
+            resolved = target.resolve()
+            out_root = Path(self.cfg.output_dir).resolve()
+            if (
+                not resolved.is_file()
+                or resolved.suffix.lower() != ".mp4"
+                or not resolved.is_relative_to(out_root)
+                or is_unc_or_device_path(resolved)
+            ):
+                return
+            os.startfile(str(resolved), "open")
+        except OSError as exc:
+            QMessageBox.warning(self, "Open Clip Failed", f"Could not open clip in external player:\n{exc}")
+
+    def _delete_current_clip(self) -> None:
+        if self._deleting_clip:
+            return
+        target = self._current_clip
+        if not target or not target.exists():
+            return
+        out_root = Path(self.cfg.output_dir).resolve()
+        if is_reparse_point(target) or not target.is_file() or target.suffix.lower() != ".mp4":
+            QMessageBox.warning(self, "Delete Refused", "Refusing to delete a non-MP4 or symbolic link entry.")
+            return
+        try:
+            if not target.resolve().is_relative_to(out_root):
+                QMessageBox.warning(self, "Delete Refused", "Clip is outside the configured Exported Clips Folder.")
+                return
+        except OSError:
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Delete Clip",
+            f"Move this clip to the Recycle Bin?\n\n{target.name}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # Re-verify target after modal dialog pause
+        try:
+            if is_reparse_point(target) or not target.resolve().is_relative_to(out_root):
+                QMessageBox.warning(self, "Delete Refused", "Clip path changed or failed safety verification.")
+                return
+        except OSError:
+            return
+
+        self._deleting_clip = True
+        self.btn_delete.setEnabled(False)
+        try:
+            src_local = self.player.source().toLocalFile()
+            player_holds_target = False
+            if src_local:
+                try:
+                    player_holds_target = Path(src_local).resolve() == target.resolve()
+                except OSError:
+                    player_holds_target = False
+            if self._current_clip == target or player_holds_target:
+                self.player.stop()
+                self.player.setSource(QUrl())
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                if self._current_clip == target:
+                    self._current_clip = None
+
+            thumb_dir = target.parent / ".thumbs"
+            thumb = thumb_dir / f"{target.stem}.jpg"
+            try:
+                moved = not target.exists()
+                for _ in range(10):
+                    if not target.exists():
+                        moved = True
+                        break
+                    if QFile.moveToTrash(str(target)):
+                        moved = True
+                        break
+                    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                    time.sleep(0.1)
+                if not moved:
+                    QMessageBox.warning(self, "Delete Failed", f"Could not move {target.name} to Recycle Bin (file in use).")
+                    return
+                if (
+                    not is_reparse_point(thumb_dir)
+                    and thumb.exists()
+                    and not is_reparse_point(thumb)
+                    and thumb.resolve().is_relative_to(out_root)
+                ):
+                    thumb.unlink(missing_ok=True)
+                if target.name in self._clip_durations:
+                    self._clip_durations.pop(target.name, None)
+                    self._save_clip_durations(thumb_dir)
+            except OSError as exc:
+                QMessageBox.warning(self, "Delete Failed", str(exc))
+            self.refresh_clips()
+        finally:
+            self._deleting_clip = False
+            self._update_clip_actions_enabled()
+
+    # ---------- Settings & Worker Handlers ----------
+    def _toggle_pause(self) -> None:
+        paused = not self.worker.is_paused()
+        self.worker.set_paused(paused)
+        self.cfg.auto_watch_paused = paused
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            logger.warning("Failed saving auto_watch_paused state: %s", exc)
+        self.btn_pause.setText("Auto-Watch: OFF" if paused else "Auto-Watch: ON")
+        self.btn_pause.setObjectName("WatchToggleOff" if paused else "WatchToggleOn")
+        _repolish(self.btn_pause)
+        self.tray_pause_action.setText("Turn Auto-Watch ON" if paused else "Turn Auto-Watch OFF")
+
+    def _open_clips_folder(self) -> None:
+        raw = str(self.cfg.output_dir).strip()
+        if is_unc_or_device_path(raw):
+            QMessageBox.warning(self, "Invalid Folder", "Network (UNC) clip paths are not supported.")
+            return
+        p = Path(raw)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            resolved = p.resolve()
+            if is_unc_or_device_path(resolved):
+                QMessageBox.warning(self, "Invalid Folder", "Network (UNC) clip paths are not supported.")
+                return
+            os.startfile(str(resolved), "explore")
+        except OSError as exc:
+            QMessageBox.warning(self, "Open Folder Failed", f"Could not open clips folder:\n{p}\n\n{exc}")
+
+    def _browse_dir(self, line_edit: QLineEdit) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Folder", line_edit.text())
+        if chosen:
+            line_edit.setText(chosen)
+
+    def _apply_settings_to_ui(self, cfg: AppConfig, *, autostart: bool | None = None) -> None:
+        self.ed_rec_dir.setText(cfg.recordings_dir)
+        self.ed_out_dir.setText(cfg.output_dir)
+
+        s_idx = self.cmb_speed.findData(cfg.speed_mode)
+        self.cmb_speed.setCurrentIndex(s_idx if s_idx >= 0 else 0)
+
+        d_idx = self.cmb_device.findData(cfg.decode_device)
+        self.cmb_device.setCurrentIndex(d_idx if d_idx >= 0 else 0)
+
+        w_idx = self.cmb_workers.findData(int(cfg.decode_workers))
+        self.cmb_workers.setCurrentIndex(w_idx if w_idx >= 0 else 0)
+
+        self.sp_pre.setValue(int(round(cfg.pre_sec)))
+        self.sp_post.setValue(int(round(cfg.post_sec)))
+        self.sp_merge.setValue(int(round(cfg.merge_gap)))
+        self.sp_idle.setValue(int(round(cfg.idle_sec)))
+        self.sp_fps.setValue(float(cfg.fps))
+
+        self.cb_notify.setChecked(cfg.notify_on_clips)
+        self.cb_min_tray.setChecked(cfg.minimize_to_tray)
+        self.cb_allow_hw_detect.blockSignals(True)
+        self.cb_allow_hw_detect.setChecked(bool(cfg.allow_hardware_detection))
+        self.cb_allow_hw_detect.blockSignals(False)
+        self._populate_device_combo(cfg.decode_device)
+        self._update_auto_worker_label()
+        self._update_app_hw_summary_label()
+        if autostart is not None:
+            self.cb_autostart.setChecked(autostart)
+
+    def _reset_settings_to_defaults(self, _checked: bool = False, *, confirm: bool = True) -> bool:
+        allow_hw = self.cb_allow_hw_detect.isChecked()
+        if confirm:
+            mode_note = (
+                "the hardware-recommended defaults for your PC"
+                if allow_hw
+                else "standard safe defaults (enable 'Allow local hardware check' above for PC-specific auto-tuning)"
+            )
+            reply = QMessageBox.question(
+                self,
+                "Reset to Recommended Defaults",
+                f"Reset scan, clip timing, hardware, sample rate, and tray settings to {mode_note}?\n\n"
+                "Your Steam Recordings Folder and Exported Clips Folder paths will NOT be changed.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+
+        defaults = AppConfig(allow_hardware_detection=allow_hw)
+        if allow_hw:
+            apply_hardware_defaults_to_config(defaults)
+        defaults.recordings_dir = self.ed_rec_dir.text().strip() or self.cfg.recordings_dir or defaults.recordings_dir
+        defaults.output_dir = self.ed_out_dir.text().strip() or self.cfg.output_dir or defaults.output_dir
+        defaults.first_run_completed = self.cfg.first_run_completed
+        self._apply_settings_to_ui(defaults, autostart=False)
+        self._save_settings(
+            status_msg=(
+                "Settings reset to recommended defaults for your PC (folder paths kept)."
+                if allow_hw
+                else "Settings reset to standard defaults (folder paths kept)."
+            )
+        )
+        return True
+
+    def _save_settings(self, _checked: bool = False, *, status_msg: str = "App settings saved.") -> None:
+        rec_dir = self.ed_rec_dir.text().strip() or default_recordings_dir()
+        out_dir = self.ed_out_dir.text().strip() or default_output_dir(rec_dir)
+        if is_unc_or_device_path(rec_dir) or is_unc_or_device_path(out_dir):
+            QMessageBox.warning(
+                self,
+                "Invalid Folder",
+                "Network (UNC) or device paths are not supported for Recordings or Exported Clips folders.",
+            )
+            return
+        self.cfg = replace(
+            self.cfg,
+            recordings_dir=rec_dir,
+            output_dir=out_dir,
+            fps=float(self.sp_fps.value()),
+            pre_sec=float(self.sp_pre.value()),
+            post_sec=float(self.sp_post.value()),
+            merge_gap=float(self.sp_merge.value()),
+            idle_sec=float(self.sp_idle.value()),
+            speed_mode=str(self.cmb_speed.currentData() or "accurate"),
+            decode_device=str(self.cmb_device.currentData() or "auto"),
+            decode_workers=int(self.cmb_workers.currentData() or 0),
+            notify_on_clips=self.cb_notify.isChecked(),
+            minimize_to_tray=self.cb_min_tray.isChecked(),
+            first_run_completed=True,
+            allow_hardware_detection=self.cb_allow_hw_detect.isChecked(),
+        )
+        save_config(self.cfg)
+        autostart_ok = True
+        try:
+            set_autostart_enabled(self.cb_autostart.isChecked())
+        except (OSError, ValueError) as exc:
+            autostart_ok = False
+            self.cb_autostart.blockSignals(True)
+            self.cb_autostart.setChecked(is_autostart_enabled())
+            self.cb_autostart.blockSignals(False)
+            QMessageBox.warning(self, "Auto-Start Error", f"Could not update Windows Startup entry:\n{exc}")
+        self._session_source_dir = self.cfg.recordings_dir
+        self.ed_session_dir.setText(self._session_source_dir)
+        self.worker.update_config(self.cfg)
+        self.refresh_clips()
+        self.refresh_sessions()
+        self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
+        self.settings_status.setText(
+            status_msg if autostart_ok else "App settings saved (Windows Auto-Start failed)."
+        )
+
+    # ---------- First-Run Setup & Steam Game Recording Controls ----------
+    def _run_setup_guide(self) -> None:
+        prev_hw = self.cb_allow_hw_detect.isChecked()
+        dlg = FirstRunSetupDialog(
+            self.ed_rec_dir.text().strip() or self.cfg.recordings_dir,
+            self,
+            is_first_run=False,
+            initial_allow_hw=prev_hw,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            chosen = dlg.selected_dir()
+            if chosen:
+                self.ed_rec_dir.setText(chosen)
+            new_hw = dlg.allow_hardware_detection()
+            self.cb_allow_hw_detect.setChecked(new_hw)
+            if new_hw and not prev_hw:
+                # Preserve all existing user preferences (timing, notifications, tray, theme); tune hardware fields only
+                tuned = replace(
+                    self.cfg,
+                    recordings_dir=self.ed_rec_dir.text().strip() or self.cfg.recordings_dir,
+                    output_dir=self.ed_out_dir.text().strip() or self.cfg.output_dir,
+                    pre_sec=float(self.sp_pre.value()),
+                    post_sec=float(self.sp_post.value()),
+                    merge_gap=float(self.sp_merge.value()),
+                    idle_sec=float(self.sp_idle.value()),
+                    notify_on_clips=self.cb_notify.isChecked(),
+                    minimize_to_tray=self.cb_min_tray.isChecked(),
+                    allow_hardware_detection=True,
+                )
+                apply_hardware_defaults_to_config(tuned)
+                self._apply_settings_to_ui(tuned)
+            self._save_settings(status_msg="Updated from Setup Guide.")
+
+    def _open_steam_settings_section(self) -> None:
+        self.tabs.setCurrentIndex(2)
+        self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
+        QTimer.singleShot(0, lambda: self.settings_scroll.ensureWidgetVisible(self.steam_card))
+
+    def _dismiss_steam_banner(self) -> None:
+        self._steam_banner_dismissed = True
+        self.steam_banner.setVisible(False)
+
+    def _on_steam_field_edited(self, *_args) -> None:
+        self._steam_form_dirty = True
+        self.lbl_steam_feedback.clear()
+
+    def _browse_steam_rec_dir(self) -> None:
+        start = self.ed_steam_rec_dir.text().strip()
+        if not start:
+            acc = self._selected_steam_account()
+            if acc is not None and acc.default_recordings_dir.is_dir():
+                start = str(acc.default_recordings_dir)
+        chosen = QFileDialog.getExistingDirectory(self, "Select Steam Recordings Folder", start or str(Path.home()))
+        if chosen:
+            self.ed_steam_rec_dir.setText(chosen)
+
+    def _reset_steam_rec_dir(self) -> None:
+        self.ed_steam_rec_dir.clear()
+
+    def _selected_steam_account(self) -> SteamAccount | None:
+        acc_id = self.cmb_steam_account.currentData()
+        if not acc_id:
+            return None
+        for acc in self._steam_accounts:
+            if acc.account_id == acc_id:
+                return acc
+        return None
+
+    def _on_steam_account_changed(self, _index: int) -> None:
+        self._steam_form_dirty = False
+        self.lbl_steam_feedback.clear()
+        self._load_selected_steam_account()
+        self._update_steam_gate_ui()
+
+    def _set_steam_controls_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.cmb_steam_account,
+            self.cmb_steam_mode,
+            self.sp_steam_minutes,
+            self.cmb_steam_quality,
+            self.cmb_steam_height,
+            self.cmb_steam_fps,
+            self.cb_steam_hw_encode,
+            self.cmb_steam_codec,
+            self.cmb_steam_audio,
+            self.cb_steam_mic,
+            self.cb_steam_mic_mono,
+            self.cb_steam_mic_agc,
+            self.cmb_steam_export_codec,
+            self.ed_steam_rec_dir,
+            self.cb_sync_clipper_dir,
+            self.cb_steam_reenable_apex,
+            self.btn_steam_recommend,
+            *self._steam_min_step_btns,
+            *self._steam_rec_btns,
+        ):
+            w.setEnabled(enabled)
+        if enabled:
+            self._update_steam_dependent_controls()
+
+    def _update_steam_dependent_controls(self, *_args) -> None:
+        active = bool(self._steam_accounts) and self._steam_account_readable
+        mode = self.cmb_steam_mode.currentData()
+        mode_on = active and (mode != MODE_OFF)
+        bg_mode = active and (mode == MODE_BACKGROUND)
+
+        self.sp_steam_minutes.setEnabled(bg_mode)
+        for b in self._steam_min_step_btns:
+            b.setEnabled(bg_mode)
+
+        for w in (
+            self.cmb_steam_quality,
+            self.cmb_steam_height,
+            self.cmb_steam_fps,
+            self.cmb_steam_audio,
+            self.cb_steam_mic,
+            self.cmb_steam_export_codec,
+            self.ed_steam_rec_dir,
+            self.cb_sync_clipper_dir,
+            self.cb_steam_reenable_apex,
+            *self._steam_rec_btns,
+        ):
+            w.setEnabled(mode_on)
+
+        # GameStream hardware encoder & codec are Steam-wide settings independent of BackgroundRecordMode
+        self.cb_steam_hw_encode.setEnabled(active)
+        hw_on = self.cb_steam_hw_encode.isChecked()
+        if not hw_on:
+            h264_idx = self.cmb_steam_codec.findData("h264")
+            if h264_idx >= 0 and self.cmb_steam_codec.currentIndex() != h264_idx:
+                self.cmb_steam_codec.blockSignals(True)
+                self.cmb_steam_codec.setCurrentIndex(h264_idx)
+                self.cmb_steam_codec.blockSignals(False)
+        self.cmb_steam_codec.setEnabled(active and hw_on)
+
+        mic_on = mode_on and self.cb_steam_mic.isChecked()
+        self.cb_steam_mic_mono.setEnabled(mic_on)
+        self.cb_steam_mic_agc.setEnabled(mic_on)
+
+    def _steam_file_signature(self, acc: SteamAccount | None) -> tuple[str, int, int] | None:
+        if acc is None:
+            return None
+        try:
+            st = acc.localconfig_path.stat()
+            return (str(acc.localconfig_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _update_hardware_summary_label(self, acc: SteamAccount | None = None) -> None:
+        if not self.cb_allow_hw_detect.isChecked():
+            self.lbl_hw_summary.setText(
+                "Local hardware check is off — enable above (or click 'Use Recommended for My PC') to auto-tune for your GPU, screen, and disk space. Nothing is stored or sent."
+            )
+            return
+        rec_dir: str | Path | None = self.ed_steam_rec_dir.text().strip()
+        if not rec_dir and acc is not None:
+            rec_dir = acc.default_recordings_dir
+        if not rec_dir:
+            rec_dir = self.cfg.recordings_dir
+        hw = detect_hardware(rec_dir)
+        self.lbl_hw_summary.setText(f"Detected PC (local only): {hw.short_summary()}")
+
+    def _apply_steam_settings_to_fields(self, acc: SteamAccount, gr: SteamGameRecordingSettings) -> None:
+        widgets = (
+            self.cmb_steam_mode,
+            self.sp_steam_minutes,
+            self.cmb_steam_quality,
+            self.cmb_steam_height,
+            self.cmb_steam_fps,
+            self.cb_steam_hw_encode,
+            self.cmb_steam_codec,
+            self.cmb_steam_audio,
+            self.cb_steam_mic,
+            self.cb_steam_mic_mono,
+            self.cb_steam_mic_agc,
+            self.cmb_steam_export_codec,
+            self.ed_steam_rec_dir,
+            self.cb_steam_reenable_apex,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            m_idx = self.cmb_steam_mode.findData(gr.mode)
+            self.cmb_steam_mode.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+
+            self.sp_steam_minutes.setValue(int(gr.background_minutes))
+
+            q_idx = self.cmb_steam_quality.findData(gr.video_bitrate)
+            if q_idx < 0:
+                self.cmb_steam_quality.addItem(f"Custom ({gr.video_bitrate})", gr.video_bitrate)
+                q_idx = self.cmb_steam_quality.findData(gr.video_bitrate)
+            self.cmb_steam_quality.setCurrentIndex(q_idx)
+
+            h_idx = self.cmb_steam_height.findData(gr.video_max_height)
+            if h_idx < 0:
+                self.cmb_steam_height.addItem(f"{gr.video_max_height}p", gr.video_max_height)
+                h_idx = self.cmb_steam_height.findData(gr.video_max_height)
+            self.cmb_steam_height.setCurrentIndex(h_idx)
+
+            f_idx = self.cmb_steam_fps.findData(gr.max_fps)
+            if f_idx < 0:
+                self.cmb_steam_fps.addItem(f"{gr.max_fps} fps", gr.max_fps)
+                f_idx = self.cmb_steam_fps.findData(gr.max_fps)
+            self.cmb_steam_fps.setCurrentIndex(f_idx)
+
+            self.cb_steam_hw_encode.setChecked(bool(gr.hardware_encode))
+            codec_key = "h265" if (gr.hardware_encode and gr.enable_h265) else "h264"
+            c_idx = self.cmb_steam_codec.findData(codec_key)
+            self.cmb_steam_codec.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+
+            a_idx = self.cmb_steam_audio.findData(gr.audio_option)
+            self.cmb_steam_audio.setCurrentIndex(a_idx if a_idx >= 0 else 0)
+
+            self.cb_steam_mic.setChecked(bool(gr.record_mic))
+            self.cb_steam_mic_mono.setChecked(bool(gr.force_mic_mono))
+            self.cb_steam_mic_agc.setChecked(bool(gr.mic_agc))
+
+            ec_idx = self.cmb_steam_export_codec.findData(gr.export_codec)
+            self.cmb_steam_export_codec.setCurrentIndex(ec_idx if ec_idx >= 0 else 0)
+
+            self.ed_steam_rec_dir.setPlaceholderText(f"Steam default ({acc.default_recordings_dir})")
+            self.ed_steam_rec_dir.setText(gr.background_record_path)
+
+            self.cb_steam_reenable_apex.setVisible(gr.apex_per_game_disabled)
+            self.cb_steam_reenable_apex.setChecked(gr.apex_per_game_disabled)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._update_steam_dependent_controls()
+
+    def _fill_recommended_steam_settings(self) -> None:
+        acc = self._selected_steam_account()
+        if acc is None:
+            return
+        if not self.cb_allow_hw_detect.isChecked():
+            reply = QMessageBox.question(
+                self,
+                "Allow Local Hardware Check?",
+                "To pick the best Steam Game Recording settings for your PC, Apex Clipper needs permission to check "
+                "your GPU, CPU threads, RAM, screen resolution, and free disk space locally.\n\n"
+                "100% local & private: Nothing is collected, saved, or sent anywhere. "
+                "Apex Clipper is strictly a local clipping tool.\n\n"
+                "Allow local hardware check?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            self.cb_allow_hw_detect.setChecked(True)
+            self.cfg.allow_hardware_detection = True
+            save_config(self.cfg)
+
+        existing: SteamGameRecordingSettings | None = None
+        try:
+            existing = read_game_recording_settings(acc.localconfig_path)
+        except Exception:
+            existing = None
+
+        rec_dir = self.ed_steam_rec_dir.text().strip() or str(acc.default_recordings_dir)
+        hw = detect_hardware(rec_dir)
+        rec, reason = recommend_steam_recording_settings(hw, existing=existing)
+        # Preserve any folder/audio edits the user already typed in the form
+        rec.background_record_path = self.ed_steam_rec_dir.text().strip()
+        rec.audio_option = int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY)
+        rec.record_mic = self.cb_steam_mic.isChecked()
+        rec.force_mic_mono = self.cb_steam_mic_mono.isChecked()
+        rec.mic_agc = self.cb_steam_mic_agc.isChecked()
+
+        self._apply_steam_settings_to_fields(acc, rec)
+        self._update_hardware_summary_label(acc)
+        self._steam_form_dirty = True
+        color = "#15803d" if self.cfg.theme == "light" else "#38bdf8"
+        self.lbl_steam_feedback.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;")
+        self.lbl_steam_feedback.setText(f"{reason} — review or tweak below, then click Apply.")
+
+    def _update_steam_gate_ui(self, *, cached_gate: tuple[bool, str] | None = None) -> None:
+        acc = self._selected_steam_account()
+        if not self._steam_accounts or acc is None:
+            self._last_steam_gate_state = "unavailable"
+            self.lbl_steam_gate.setText(
+                "No local Steam installation or account config (localconfig.vdf) was found on this PC."
+            )
+            self.lbl_steam_gate.setProperty("gateState", "unavailable")
+            _repolish(self.lbl_steam_gate)
+            self.btn_steam_apply.setEnabled(False)
+            return
+
+        if not self._steam_account_readable:
+            self._last_steam_gate_state = "unavailable"
+            self.lbl_steam_gate.setText(
+                "Could not read this account's localconfig.vdf safely. Applying changes is disabled to keep the file safe."
+            )
+            self.lbl_steam_gate.setProperty("gateState", "unavailable")
+            _repolish(self.lbl_steam_gate)
+            self.btn_steam_apply.setEnabled(False)
+            return
+
+        ready, state = cached_gate if cached_gate is not None else check_steam_write_ready(acc.localconfig_path)
+        self._last_steam_gate_state = state
+        if state == "steam_running":
+            self.lbl_steam_gate.setText(
+                "Steam is currently running — you can adjust choices below, and 'Apply to Steam Config' will unlock "
+                "automatically once Steam exits completely (including the system tray icon)."
+            )
+            self.lbl_steam_gate.setProperty("gateState", "locked")
+            self.btn_steam_apply.setEnabled(False)
+        elif state == "file_busy":
+            self.lbl_steam_gate.setText(
+                "Steam is closing and still holding localconfig.vdf — waiting automatically for it to release the file..."
+            )
+            self.lbl_steam_gate.setProperty("gateState", "locked")
+            self.btn_steam_apply.setEnabled(False)
+        elif state == "read_only":
+            self.lbl_steam_gate.setText(
+                "Steam localconfig.vdf is read-only or access was denied — check file permissions before applying."
+            )
+            self.lbl_steam_gate.setProperty("gateState", "unavailable")
+            self.btn_steam_apply.setEnabled(False)
+        elif ready:
+            self.lbl_steam_gate.setText(
+                "Steam is closed and localconfig.vdf is unlocked — ready to apply changes (a backup will be saved first)."
+            )
+            self.lbl_steam_gate.setProperty("gateState", "ready")
+            self.btn_steam_apply.setEnabled(True)
+        else:
+            self.lbl_steam_gate.setText("Steam localconfig.vdf is not accessible on disk.")
+            self.lbl_steam_gate.setProperty("gateState", "unavailable")
+            self.btn_steam_apply.setEnabled(False)
+        _repolish(self.lbl_steam_gate)
+
+    def _poll_steam_live_status(self) -> None:
+        """Auto-detect Steam exiting, file-handle release, and fresh localconfig.vdf flushes."""
+        if not self._steam_accounts:
+            now_m = time.monotonic()
+            if (now_m - self._last_no_steam_poll) < 15.0:
+                return
+            self._last_no_steam_poll = now_m
+            self.refresh_steam_recording_status(reload_fields=True)
+            return
+
+        acc = self._selected_steam_account()
+        if acc is None:
+            return
+
+        prev_state = self._last_steam_gate_state
+        # Once already unlocked and Steam is closed, avoid repeating exclusive CreateFileW opens every 1.2s
+        if prev_state == "ready" and not is_steam_running() and acc.localconfig_path.is_file():
+            ready, state = True, "ready"
+        else:
+            ready, state = check_steam_write_ready(acc.localconfig_path)
+        sig = self._steam_file_signature(acc)
+        file_changed = sig != self._last_steam_file_sig
+
+        if state != prev_state:
+            self._update_steam_gate_ui(cached_gate=(ready, state))
+
+        if file_changed:
+            self._last_steam_file_sig = sig
+            if not self._steam_form_dirty:
+                self._load_selected_steam_account()
+            self._update_steam_warning_banner()
+        elif ready and prev_state in ("steam_running", "file_busy"):
+            # Steam just finished exiting & released localconfig.vdf; refresh status badge & banner
+            if not self._steam_form_dirty:
+                self._load_selected_steam_account()
+            self._update_steam_warning_banner()
+
+    def _load_selected_steam_account(self) -> None:
+        acc = self._selected_steam_account()
+        self._update_hardware_summary_label(acc)
+        if acc is None:
+            self._last_steam_file_sig = None
+            self.lbl_steam_status.setText("Steam Not Found")
+            self.lbl_steam_status.setProperty("steamState", "unknown")
+            _repolish(self.lbl_steam_status)
+            self.cb_steam_reenable_apex.setVisible(False)
+            return
+
+        self._last_steam_file_sig = self._steam_file_signature(acc)
+        try:
+            gr = read_game_recording_settings(acc.localconfig_path)
+        except Exception as exc:
+            logger.warning("Failed reading Steam localconfig.vdf (%s): %s", acc.localconfig_path, exc)
+            self._steam_account_readable = False
+            self.lbl_steam_status.setText("Config Unreadable")
+            self.lbl_steam_status.setProperty("steamState", "unknown")
+            _repolish(self.lbl_steam_status)
+            self._set_steam_controls_enabled(False)
+            self.cmb_steam_account.setEnabled(bool(self._steam_accounts))
+            self.btn_steam_apply.setEnabled(False)
+            return
+        self._steam_account_readable = True
+        self._set_steam_controls_enabled(True)
+
+        # Update status pill for selected account
+        if gr.is_recording_apex_in_background:
+            self.lbl_steam_status.setText(
+                f"Background ON — {gr.background_minutes} min · {gr.quality_short_label()} · "
+                f"{gr.height_short_label()} · {gr.max_fps} fps · {gr.effective_codec_label}"
+            )
+            self.lbl_steam_status.setProperty("steamState", "ok")
+        elif gr.mode == MODE_BACKGROUND and gr.apex_per_game_disabled:
+            self.lbl_steam_status.setText("Apex Disabled Per-Game")
+            self.lbl_steam_status.setProperty("steamState", "warn")
+        elif gr.mode == MODE_MANUAL:
+            self.lbl_steam_status.setText("Manual Only")
+            self.lbl_steam_status.setProperty("steamState", "warn")
+        else:
+            self.lbl_steam_status.setText("OFF")
+            self.lbl_steam_status.setProperty("steamState", "off")
+        _repolish(self.lbl_steam_status)
+
+        # If this account has never configured Steam Game Recording AND user allowed local hardware check,
+        # pre-fill hardware-based defaults while keeping Recording Mode accurately showing OFF.
+        display_gr = gr
+        if not gr.has_section and self.cb_allow_hw_detect.isChecked():
+            hw = detect_hardware(acc.default_recordings_dir)
+            rec, _ = recommend_steam_recording_settings(hw, existing=gr)
+            rec.mode = MODE_OFF
+            display_gr = rec
+
+        self._apply_steam_settings_to_fields(acc, display_gr)
+        self._update_hardware_summary_label(acc)
+
+    def _update_steam_warning_banner(self) -> None:
+        if not self._steam_accounts or self._steam_banner_dismissed:
+            self.steam_banner.setVisible(False)
+            return
+
+        primary = self._steam_accounts[0]
+        try:
+            pgr = read_game_recording_settings(primary.localconfig_path)
+        except Exception:
+            self.steam_banner.setVisible(False)
+            return
+
+        who = primary.account_name or f"Account {primary.account_id}"
+        if pgr.is_recording_apex_in_background:
+            self.steam_banner.setVisible(False)
+        elif pgr.mode == MODE_BACKGROUND and pgr.apex_per_game_disabled:
+            self.lbl_steam_banner.setText(
+                f"Steam Background Recording is ON for {who}, but Apex Legends is disabled per-game — Apex won't be recorded."
+            )
+            self.steam_banner.setVisible(True)
+        elif pgr.mode == MODE_MANUAL:
+            self.lbl_steam_banner.setText(
+                f"Steam Game Recording for {who} is set to Manual Only — Auto-Watch needs Background Recording."
+            )
+            self.steam_banner.setVisible(True)
+        else:
+            self.lbl_steam_banner.setText(
+                f"Steam Background Recording is OFF for {who} — Apex Legends matches will not be recorded."
+            )
+            self.steam_banner.setVisible(True)
+
+    def refresh_steam_recording_status(self, *, reload_fields: bool = True) -> None:
+        """Refresh local Steam accounts, recording status badge, top warning banner, and auto-unlock gate."""
+        prev_id = self.cmb_steam_account.currentData()
+        try:
+            self._steam_accounts = list_steam_accounts()
+        except Exception as exc:
+            logger.debug("Steam account discovery failed: %s", exc)
+            self._steam_accounts = []
+
+        self.cmb_steam_account.blockSignals(True)
+        try:
+            self.cmb_steam_account.clear()
+            for acc in self._steam_accounts:
+                self.cmb_steam_account.addItem(acc.display_label, acc.account_id)
+            if prev_id:
+                idx = self.cmb_steam_account.findData(prev_id)
+                if idx >= 0:
+                    self.cmb_steam_account.setCurrentIndex(idx)
+        finally:
+            self.cmb_steam_account.blockSignals(False)
+
+        has_accounts = bool(self._steam_accounts)
+        self._steam_basic_form.setRowVisible(self._steam_account_field, len(self._steam_accounts) > 1)
+        self._set_steam_controls_enabled(has_accounts)
+
+        if reload_fields or not has_accounts:
+            self._steam_form_dirty = False
+            self._load_selected_steam_account()
+        self._update_steam_gate_ui()
+        self._update_steam_warning_banner()
+
+    def _apply_steam_recording_settings(self) -> None:
+        acc = self._selected_steam_account()
+        if acc is None:
+            return
+
+        ready, state = check_steam_write_ready(acc.localconfig_path)
+        if not ready:
+            self._update_steam_gate_ui()
+            msg = (
+                "Steam is still finishing shutdown and holding localconfig.vdf open.\n\n"
+                "Wait a moment — this will unlock automatically as soon as Steam releases the file."
+                if state == "file_busy"
+                else "Cannot edit Steam settings while Steam is open.\n\n"
+                "Completely exit Steam (right-click the Steam tray icon -> Exit Steam). "
+                "Editing will unlock automatically as soon as Steam finishes closing."
+            )
+            QMessageBox.warning(self, "Steam Config Locked", msg)
+            return
+
+        rec_path = self.ed_steam_rec_dir.text().strip()
+        if rec_path:
+            if is_unc_or_device_path(rec_path):
+                QMessageBox.warning(self, "Invalid Folder", "Network (UNC) or device paths are not supported for Steam recordings.")
+                return
+            rp = Path(rec_path)
+            if not rp.exists():
+                reply = QMessageBox.question(
+                    self,
+                    "Create Recordings Folder?",
+                    f"The folder does not exist yet:\n{rp}\n\nCreate it now?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+                try:
+                    rp.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    QMessageBox.warning(self, "Could Not Create Folder", f"Failed to create folder:\n{rp}\n\n{exc}")
+                    return
+
+        hw_encode = self.cb_steam_hw_encode.isChecked()
+        enable_h265 = hw_encode and (str(self.cmb_steam_codec.currentData() or "h265") == "h265")
+        new_settings = SteamGameRecordingSettings(
+            mode=int(self.cmb_steam_mode.currentData() if self.cmb_steam_mode.currentData() is not None else MODE_OFF),
+            background_minutes=int(self.sp_steam_minutes.value()),
+            video_bitrate=str(self.cmb_steam_quality.currentData() or "preset_default"),
+            video_max_height=int(self.cmb_steam_height.currentData() or 0),
+            max_fps=int(self.cmb_steam_fps.currentData() or 60),
+            background_record_path=rec_path,
+            hardware_encode=hw_encode,
+            enable_h265=enable_h265,
+            audio_option=int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY),
+            record_mic=self.cb_steam_mic.isChecked(),
+            force_mic_mono=self.cb_steam_mic_mono.isChecked(),
+            mic_agc=self.cb_steam_mic_agc.isChecked(),
+            export_codec=int(self.cmb_steam_export_codec.currentData() or EXPORT_CODEC_DEFAULT),
+        )
+        clear_apex = self.cb_steam_reenable_apex.isVisible() and self.cb_steam_reenable_apex.isChecked()
+
+        try:
+            backup_path = write_game_recording_settings(acc, new_settings, clear_apex_disable=clear_apex)
+        except SteamRunningError as exc:
+            self._update_steam_gate_ui()
+            QMessageBox.warning(self, "Steam Config Locked", str(exc))
+            return
+        except (VdfParseError, OSError, UnicodeDecodeError) as exc:
+            QMessageBox.warning(self, "Could Not Save Steam Config", f"Failed to update Steam settings:\n\n{exc}")
+            return
+
+        self._steam_form_dirty = False
+        self._steam_banner_dismissed = False
+
+        if self.cb_sync_clipper_dir.isChecked():
+            eff_dir = str(new_settings.effective_recordings_dir(acc))
+            if eff_dir.rstrip("\\/").lower() != self.cfg.recordings_dir.strip().rstrip("\\/").lower():
+                self.ed_rec_dir.setText(eff_dir)
+                self._save_settings(status_msg="Apex Clipper folder synced with Steam.")
+
+        self.refresh_steam_recording_status(reload_fields=True)
+        color = "#15803d" if self.cfg.theme == "light" else "#22c55e"
+        self.lbl_steam_feedback.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;")
+        self.lbl_steam_feedback.setText(
+            f"Saved to Steam config (backup: {backup_path.name}). Launch Steam for changes to take effect."
+        )
+
+    def _on_status_changed(self, state_key: str, message: str) -> None:
+        color = _STATE_COLORS.get(state_key, "#94a3b8")
+        self.status_dot.setStyleSheet(f"color: {color}; font-size: 14px;")
+        self.status_label.setText(message)
+        self.tray.setToolTip(f"Apex Clipper — {message}")
+
+    def _on_progress_changed(self, pct: int, detail: str) -> None:
+        if pct < 0:
+            self.progress_wrap.setVisible(False)
+        else:
+            self.progress_wrap.setVisible(True)
+            self.progress_bar.setValue(pct)
+            self.progress_text.setText(detail)
+
+    def _on_scanning_changed(self, active: bool) -> None:
+        self._is_scanning = active
+        self._scan_pending = False
+        if active:
+            self.progress_wrap.setVisible(True)
+        self.btn_pause_scan.setVisible(active)
+        self.btn_stop_scan.setVisible(active)
+        self.btn_clear_cache.setEnabled(not active)
+        if active:
+            self.btn_pause_scan.setEnabled(True)
+            self.btn_stop_scan.setEnabled(True)
+        else:
+            self.btn_pause_scan.setText("Pause Scan")
+        self._update_scan_selected_btn()
+
+    def _on_scan_paused_changed(self, paused: bool) -> None:
+        self.btn_pause_scan.setText("Resume Scan" if paused else "Pause Scan")
+
+    def _on_clip_saved(self, path_str: str) -> None:
+        if not self._initial_ui_loaded:
+            return
+        p = Path(path_str)
+        if not p.is_file() or is_reparse_point(p):
+            self.refresh_clips()
+            return
+        key = str(p)
+        if key in self._clip_items:
+            return
+        try:
+            st = p.stat()
+        except OSError:
+            self.refresh_clips()
+            return
+        thumbs_dir = p.parent / ".thumbs"
+        thumb_p = thumbs_dir / f"{p.stem}.jpg"
+        duration = self._clip_durations.get(p.name)
+        item = QListWidgetItem(_format_clip_label(p, duration, size_bytes=st.st_size, mtime=st.st_mtime))
+        item.setData(Qt.ItemDataRole.UserRole, key)
+        has_thumb = _is_cached_thumbnail(thumb_p)
+        if has_thumb:
+            item.setIcon(QIcon(QPixmap(str(thumb_p))))
+        self.clip_list.insertItem(0, item)
+        self._clip_items[key] = item
+        total = self.clip_list.count()
+        self.clip_count_label.setText(f"Clips ({total})")
+        self.empty_panel.setVisible(False)
+        self.clip_list.setVisible(True)
+        if self._current_clip is None:
+            self._suppress_autoplay = True
+            try:
+                self.clip_list.setCurrentRow(0)
+            finally:
+                self._suppress_autoplay = False
+            self._update_clip_actions_enabled()
+        if not has_thumb or duration is None:
+            self._enqueue_thumbs([(p, thumb_p, not has_thumb)])
+
+    def _on_batch_finished(self, count: int, tags: list, message: str) -> None:
+        self.session_feedback.setText(message)
+        if count > 0:
+            self._last_scan_new_clips = count
+            self.btn_watch_new_clips.setText(f"Watch {count} New Clip{'s' if count != 1 else ''} →")
+            self.btn_watch_new_clips.setVisible(True)
+        else:
+            self._last_scan_new_clips = 0
+            self.btn_watch_new_clips.setVisible(False)
+        if self._initial_ui_loaded:
+            self.refresh_sessions()
+        if count > 0:
+            if self._initial_ui_loaded and self.clip_list.count() == 0:
+                self.refresh_clips()
+            if self.cfg.notify_on_clips and QSystemTrayIcon.isSystemTrayAvailable():
+                summary = ", ".join(tags[:3])
+                self._tray_message_opens_clips = True
+                self.tray.showMessage(
+                    "Apex Clipper",
+                    f"Saved {count} new Apex highlight clip(s) ({summary}). Click to watch.",
+                    self.app_icon,
+                    5000,
+                )
+
+    def _on_error(self, msg: str) -> None:
+        if self.isVisible():
+            QMessageBox.warning(self, "Apex Clipper", msg)

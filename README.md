@@ -1,0 +1,140 @@
+# Apex Steam Clipper
+
+A **100% local, offline Windows desktop app** (`ApexClipper.exe`) that watches your **Steam Game Recording** folder for **Apex Legends** and automatically saves lossless MP4 highlight clips whenever you get a **Knock**, **Re-Knock**, **Elimination**, or **Squad Wipe**.
+
+No accounts. No cloud uploads. No overlays. Zero impact on your in-game FPS.
+
+---
+
+## Highlights
+
+- **100% Local & Offline:** Zero accounts, zero analytics, zero crash-upload telemetry, ONNX Runtime telemetry explicitly disabled, and zero outbound network connections.
+- **0% In-Game FPS Impact:** Auto-Watch waits **3 minutes (180 seconds)** with no active Steam recordings across *all* games before scanning. If you launch Apex or any other game mid-scan, it pauses immediately and finishes later.
+- **Zero Anti-Cheat Risk:** Never touches Apex Legends (`r5apex.exe`), its memory, hooks, overlays, or your display. It only reads Steam's saved recording files from disk.
+- **Lossless MP4 Highlight Clips:** Detects **Knocks**, **Re-Knocks**, **Eliminations**, and **Squad Wipes** and copies the matching video and audio streams directly into clean `.mp4` files with no re-encoding quality loss.
+- **Smart No-Overlap Fight Merging:** Consecutive knocks, eliminations, and wipes within **25 seconds** (or whose clip windows overlap) merge automatically into one continuous clip (default: **15s before** the first event to **8s after** the last).
+- **Persistent Scan Cache:** Remembers scanned sessions and chunk progress so finished recordings are never scanned twice unless you check **Force re-scan cached** or click **Clear Cache**.
+- **Opt-In Local Hardware Auto-Tuning:** Off by default. If you allow it, the app checks your GPU, CPU threads, RAM, display, and free disk space **in memory only** (never saved to files or sent anywhere) to suggest optimal decode and Steam recording defaults.
+- **Built-In HEVC / H.264 Clip Player:** Browse clip thumbnails, play both H.264 and H.265/HEVC clips natively (`Space` to play/pause, `Left`/`Right` to seek 5s, click-to-seek, remembered volume/mute), reveal in Explorer, or send to the Recycle Bin.
+- **Light & Dark Themes:** Switch themes anytime from the header bar; your preference is saved automatically.
+- **Safe Steam Game Recording Controls:** View and configure Steam's recording mode, length, quality, resolution, FPS, GPU hardware encoding, **H.265 / H.264** codec, audio source, microphone, and folder right inside the app. Edits stay strictly locked until Steam completely exits and releases `localconfig.vdf`, and an automatic timestamped backup (up to 10 per account) is saved before every write.
+
+---
+
+## Screenshots
+
+### Clips Tab & Built-In Player
+Browse exported highlight clips with automatic event tags, thumbnails, and native H.264/HEVC playback.
+
+![Clips tab with built-in player](docs/screenshots/clips-tab.png)
+
+### Sessions Tab & Persistent Cache
+Pick individual Apex Legends background or manual recordings to scan, track cache status (`Unscanned`, `New chunks`, `Cached`), or clean up old recording folders safely via the Recycle Bin.
+
+![Sessions tab with scan cache status](docs/screenshots/sessions-tab.png)
+
+### Settings & Safe Steam Game Recording Card
+Tune clip timing, scan speed (`Accurate` vs. `Turbo`), and Steam Game Recording settings — including H.265/H.264 and audio source — with live Steam-exit safety checks.
+
+![Settings tab and Steam Game Recording card](docs/screenshots/settings-tab.png)
+
+### First-Time Setup Guide
+Validates your Steam recordings folder automatically (catching common subfolder mistakes) and lets you choose whether to enable opt-in local hardware auto-tuning.
+
+![First-Time Setup dialog](docs/screenshots/setup-dialog.png)
+
+---
+
+## Download & Quick Start (Windows 10 / 11, 64-bit)
+
+No Python installation is required for the standalone Windows download.
+
+1. **Download the release ZIP:**
+   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.1.0-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
+
+2. **Extract the entire ZIP folder:**
+   Right-click `ApexSteamClipper-v0.1.0-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
+   - **Important:** Do not run `ApexClipper.exe` from inside the ZIP, and always keep the **`_internal`** folder right next to **`ApexClipper.exe`**.
+
+3. **Launch the app:**
+   Open the extracted `ApexClipper` folder and double-click **`ApexClipper.exe`**.
+
+4. **Windows SmartScreen notice (first launch):**
+   Because this free, open-source build is not digitally code-signed yet, Windows Defender SmartScreen may show **"Windows protected your PC"**.
+   Click **More info** → **Run anyway**.
+
+5. **Optional — Verify the download checksum (PowerShell):**
+   ```powershell
+   Get-FileHash .\ApexSteamClipper-v0.1.0-win64.zip -Algorithm SHA256
+   ```
+   Compare the printed hash with the value in `SHA256SUMS.txt` from the same GitHub Release.
+
+6. **Set up Steam Game Recording for Apex Legends:**
+   - Open **Steam → Settings → Game Recording** (or use the **Steam Game Recording** card in Apex Clipper's **Settings** tab while Steam is closed).
+   - Set Recording Mode to **Record in Background** (recommended: **120 min**, **60 fps**, **GPU Hardware Encoding** on, **H.265 / HEVC** for smaller files).
+   - **Important Apex Legends audio tip:** Under **Record audio from**, choose **All system audio**. Steam's default **Game audio only** option can miss Apex Legends game sound.
+   - **Troubleshooting missing audio after PC sleep:** If Steam stops capturing system audio after your PC wakes from sleep, unplug and replug your USB headset/audio device or restart Windows, then start a new recording.
+
+7. **Play Apex Legends:**
+   Leave Apex Clipper open (or minimized to the Windows system tray near the clock). Three minutes after your game closes, Auto-Watch scans your new Apex session automatically and notifies you when fresh highlight clips are ready.
+
+---
+
+## Privacy, Permissions & Local Files
+
+- **Strictly a local clipping tool:** Apex Steam Clipper only scans your local Steam recordings and saves highlight MP4 clips to your chosen folder. It has no accounts, no analytics, no telemetry, disables ONNX Runtime telemetry events, and makes **no network connections**.
+- **What local Steam info is read (read-only):** To locate your recordings folder and show whether Steam Game Recording is enabled, the app reads Steam's install path from Windows Registry (`HKCU\Software\Valve\Steam`), Steam's local `loginusers.vdf` and `localconfig.vdf`, and checks the Windows process list only for `steam.exe` and `steamwebhelper.exe` while the Settings tab is open so edits unlock automatically when Steam closes.
+- **Opt-in local hardware check:** On first launch (and anytime in **Settings**), the app asks your permission before checking your GPU, CPU threads, RAM, screen resolution, and free disk space.
+  - **If off (default):** No hardware probing runs; standard safe defaults are used out of the box.
+  - **If allowed:** Hardware specs are checked **locally in memory only** and are **never saved** to `config.json`, cache files, or logs.
+- **Safe local Steam config edits:** Edits to `localconfig.vdf` are blocked until Steam completely exits and releases the file. A timestamped backup is saved in `%APPDATA%\ApexClipper\steam_backups\` (capped at 10 per account) before any write, and only the `GameRecording` and `GameStream` sections are updated.
+- **Local files created on your PC:**
+  - `%APPDATA%\ApexClipper\config.json` — app settings
+  - `%APPDATA%\ApexClipper\apex_clipper.lock` — single-instance lock
+  - `%APPDATA%\ApexClipper\logs\apex_clipper.log` (and `.1`–`.3`) — rotating troubleshooting logs
+  - `%APPDATA%\ApexClipper\steam_backups\` — automatic Steam `localconfig.vdf` backups
+  - Inside your Exported Clips folder: exported `.mp4` clips, `.thumbs/` preview images and `durations.json`, and `.clipper_state.json` (stores only chunk progress and event timestamps/types — never opponent gamer tags)
+  - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
+
+---
+
+## For Developers: Run from Python, Test & Rebuild
+
+### Run from Python 3.13
+
+Install official **Python 3.13** for Windows (64-bit), then run from the repository root:
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m apex_clipper.app
+```
+
+> Note: `rapidocr-onnxruntime` lists `opencv-python` as a transitive dependency. For Windows 10/11 N/KN compatibility (zero `MFPlat.DLL` dependency), uninstall `opencv-python` and force-reinstall `opencv-python-headless==5.1.0.95` with `--no-deps`.
+
+### Run Unit Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t .
+```
+
+### Rebuild the Standalone Windows App & CLI Helpers
+
+Install the build tools (`requirements-build.txt`), close any running `ApexClipper.exe` instance in the system tray, and run **`build_exe.bat`** (or PyInstaller directly):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\pyinstaller.exe --clean --noconfirm --distpath dist --workpath build ApexClipper.spec
+```
+
+Additional helper scripts included in the repository:
+- **`launch_app.bat`** — launches `dist\ApexClipper\ApexClipper.exe` if built, otherwise starts from `.venv`
+- **`scan_apex.bat`** — command-line scan helper (supports `--speed accurate|turbo`)
+- **`watch_apex.bat`** — command-line Auto-Watch helper
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE). Provided "as is" for personal, non-commercial local gameplay clipping.

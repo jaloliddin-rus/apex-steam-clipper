@@ -1,0 +1,13 @@
+.venv/
+.venv-release/
+dist/
+build/
+release/
+*.zip
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.vscode/
+.thumbs/
+*.log
