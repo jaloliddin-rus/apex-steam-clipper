@@ -8,9 +8,9 @@ A **100% local, offline Windows desktop app** (`ApexClipper.exe`) that watches y
 
 ## Video Walkthrough
 
-[![Watch Apex Steam Clipper 2-Minute Walkthrough on YouTube](docs/screenshots/video-thumbnail.png)](https://youtu.be/_itILBQqQdQ)
+https://github.com/user-attachments/assets/fc33b7e6-f4ac-4337-9b9d-0adde30d9db9
 
-**[Watch the full 2-minute 1080p60 walkthrough on YouTube](https://youtu.be/_itILBQqQdQ)** — covers guided setup, zero-click hands-free Auto-Watch, manual session scanning, lossless highlight playback, Dark/Light themes, and safe Steam Game Recording configuration.
+*2-minute 1080p60 walkthrough with voiceover — covers guided setup, zero-click hands-free Auto-Watch, manual session scanning, lossless highlight playback, Dark/Light themes, and safe Steam Game Recording configuration.*
 
 ---
 
