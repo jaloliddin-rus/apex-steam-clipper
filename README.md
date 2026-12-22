@@ -100,12 +100,12 @@ No Python installation is required for the standalone Windows download.
 - **Opt-in local hardware check:** On first launch (and anytime in **Settings**), the app asks your permission before checking your GPU, CPU threads, RAM, screen resolution, and free disk space.
   - **If off (default):** No hardware probing runs; standard safe defaults are used out of the box.
   - **If allowed:** Hardware specs are checked **locally in memory only** and are **never saved** to `config.json`, cache files, or logs.
-- **Safe local Steam config edits:** Edits to `localconfig.vdf` are blocked until Steam completely exits and releases the file. A timestamped backup is saved in `%APPDATA%\ApexClipper\steam_backups\` (capped at 10 per account) before any write, and only the `GameRecording` and `GameStream` sections are updated.
+- **Safe local Steam config edits:** Edits to `localconfig.vdf` are blocked until Steam completely exits and releases the file. A timestamped backup of the recording settings is saved in `%APPDATA%\ApexClipper\steam_backups\` (capped at 10 per account) before any write, and only the `GameRecording` and `GameStream` sections are updated.
 - **Local files created on your PC:**
   - `%APPDATA%\ApexClipper\config.json` — app settings
   - `%APPDATA%\ApexClipper\apex_clipper.lock` — single-instance lock
   - `%APPDATA%\ApexClipper\logs\apex_clipper.log` (and `.1`–`.3`) — rotating troubleshooting logs
-  - `%APPDATA%\ApexClipper\steam_backups\` — automatic Steam `localconfig.vdf` backups. **Private, do not share:** these are full copies of Steam's settings file, including Steam authorization data and friends' names. Leave this folder out when you report a problem
+  - `%APPDATA%\ApexClipper\steam_backups\` — automatic backups of your Steam recording settings (`recording_settings_*`). **Private, do not share:** files named `localconfig_*` come from version 0.1.1 or older. They are full copies of Steam's settings file, including Steam authorization data and friends' names. You can delete them
   - Inside your Exported Clips folder: per-session subfolders (for example, `2026-12-17_14-30-12/`) containing exported `.mp4` clips, plus `.thumbs/` preview images, `durations.json` and `no_sound.json`, and `.clipper_state.json` in the main folder (stores only chunk progress and event timestamps/types — never opponent gamer tags)
   - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
 

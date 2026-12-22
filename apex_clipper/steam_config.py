@@ -1022,6 +1022,18 @@ def apply_game_recording_to_vdf_text(
     return updated
 
 
+def recording_sections_only(text: str) -> str:
+    """Return just the recording sections of localconfig.vdf. The rest is private: logins, friends, game tickets."""
+    root = _find_child(_parse_vdf_entries(text), "UserLocalConfigStore")
+    eol = "\r\n" if "\r\n" in text else "\n"
+    sections = [
+        f"\t{text[e.key_start:e.brace_close + 1]}{eol}"
+        for e in root.children
+        if e.children is not None and e.key.lower() in ("gamerecording", "gamestream")
+    ]
+    return f'"UserLocalConfigStore"{eol}{{{eol}{"".join(sections)}}}{eol}'
+
+
 def steam_backup_dir() -> Path:
     return config_path().parent / "steam_backups"
 
@@ -1029,7 +1041,7 @@ def steam_backup_dir() -> Path:
 def _prune_account_backups(bdir: Path, account_id: str, keep: int = _MAX_BACKUPS_PER_ACCOUNT) -> None:
     try:
         matches = sorted(
-            bdir.glob(f"localconfig_{account_id}_*.vdf.bak"),
+            bdir.glob(f"recording_settings_{account_id}_*.vdf.bak"),
             key=lambda p: p.stat().st_mtime_ns,
             reverse=True,
         )
@@ -1074,23 +1086,25 @@ def write_game_recording_settings(
     raw = _read_vdf_text_checked(src, strict_utf8=True)
     updated = apply_game_recording_to_vdf_text(raw, settings, clear_apex_disable=clear_apex_disable)
 
-    # Create unique timestamped backup exclusively (never clobbers same-second backups or follows symlinks)
+    # Create unique timestamped backup exclusively (never clobbers same-second backups or follows symlinks).
+    # Not named localconfig: copying it over the real file would wipe everything else in there.
+    backup = recording_sections_only(raw)
     bdir = backup_dir or steam_backup_dir()
     bdir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_path: Path | None = None
     for seq in range(100):
         suffix = "" if seq == 0 else f"_{seq}"
-        cand = bdir / f"localconfig_{acc_id}_{ts}{suffix}.vdf.bak"
+        cand = bdir / f"recording_settings_{acc_id}_{ts}{suffix}.vdf.bak"
         try:
             with open(cand, "xb") as dst_fh:
-                dst_fh.write(raw.encode("utf-8"))
+                dst_fh.write(backup.encode("utf-8"))
             backup_path = cand
             break
         except FileExistsError:
             continue
     if backup_path is None:
-        raise OSError("Could not create a unique localconfig.vdf backup file.")
+        raise OSError("Could not create a unique backup file.")
 
     _prune_account_backups(bdir, acc_id)
 

@@ -230,7 +230,7 @@ class AuditRegressionTests(unittest.TestCase):
                         backup_dir=bdir,
                     )
                 self.assertIn(b"\r\n", lc.read_bytes())
-                self.assertLessEqual(len(list(bdir.glob("localconfig_10000001_*.vdf.bak"))), 10)
+                self.assertEqual(len(list(bdir.iterdir())), 10)
 
                 # Non-UTF-8 bytes in localconfig.vdf must raise VdfParseError cleanly
                 lc.write_bytes(b'"UserLocalConfigStore"\r\n{\r\n\t"Bad"\t\t"\xff\xfe"\r\n}\r\n')

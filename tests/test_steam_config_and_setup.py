@@ -301,12 +301,32 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 sc.is_steam_running = lambda: False
                 backup_path = sc.write_game_recording_settings(acc, target, backup_dir=bdir)
                 self.assertTrue(backup_path.is_file())
-                self.assertEqual(backup_path.read_text(encoding="utf-8"), SAMPLE_LOCALCONFIG_NO_GR)
+                self.assertEqual(backup_path.read_text(encoding="utf-8"), '"UserLocalConfigStore"\n{\n}\n')  # nothing set before
                 after = sc.read_game_recording_settings(lc)
                 self.assertEqual(after.mode, sc.MODE_BACKGROUND)
                 self.assertEqual(after.background_minutes, 45)
         finally:
             sc.is_steam_running = orig_running
+
+    def test_backup_holds_the_recording_settings_and_no_private_steam_data(self) -> None:
+        private = '\t"SharedAuth"\n\t{\n\t\t"AuthData"\t\t"secret-login"\n\t}\n\t"friends"\n\t{\n\t\t"1"\n\t\t{\n\t\t\t"name"\t\t"Some Friend"\n\t\t}\n\t}\n'
+        stream = '\t"GameStream"\n\t{\n\t\t"EnableVideoH265"\t\t"0"\n\t}\n'
+        for eol in ("\n", "\r\n"):
+            with self.subTest(eol=eol), tempfile.TemporaryDirectory() as tmp:
+                original = SAMPLE_LOCALCONFIG_WITH_GR.replace('\t"apps"\n', private + stream + '\t"apps"\n').replace("\n", eol)
+                lc = Path(tmp) / "localconfig.vdf"
+                lc.write_bytes(original.encode())
+                acc = sc.SteamAccount("10000001", lc, Path(tmp))
+                with patch.object(sc, "check_steam_write_ready", return_value=(True, "ready")):
+                    backup = sc.write_game_recording_settings(
+                        acc, sc.SteamGameRecordingSettings(background_minutes=45), backup_dir=Path(tmp) / "backups"
+                    )
+                saved = backup.read_bytes().decode()
+                recording = original[original.index('\t"GameRecording"') : original.index('\t"SharedAuth"')]
+                self.assertEqual(saved, f'"UserLocalConfigStore"{eol}{{{eol}{recording}{stream.replace(chr(10), eol)}}}{eol}')
+                self.assertEqual(sc.read_game_recording_from_text(saved), sc.read_game_recording_from_text(original))
+                self.assertIn("secret-login", lc.read_bytes().decode())  # the real file keeps everything
+                self.assertFalse(backup.name.startswith("localconfig"))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows process list")
     def test_steam_process_list_error_blocks_edits(self) -> None:
@@ -346,7 +366,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), original if restart else original + b"\r\n")
                 self.assertEqual(list(root.glob(".localconfig_*.tmp")), [])
                 backup, = (root / "backups").glob("*.bak")
-                self.assertEqual(backup.read_bytes(), original)
+                self.assertEqual(backup.read_bytes(), b'"UserLocalConfigStore"\n{\n}\n')
 
     def test_list_steam_accounts_multi_account_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,7 +861,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 self.assertFalse(saved.mic_agc)
                 self.assertEqual(saved.export_codec, sc.EXPORT_CODEC_H264)
                 self.assertEqual(saved.background_record_path, str(rec_dir))
-                self.assertTrue(any(bdir.glob("localconfig_10000001_*.vdf.bak")))
+                self.assertTrue(any(bdir.glob("recording_settings_10000001_*.vdf.bak")))
                 win.close()
         finally:
             gui_mod.list_steam_accounts = orig_list
