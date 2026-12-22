@@ -21,6 +21,7 @@ import time
 from typing import Callable
 import uuid
 import wave
+import winreg
 import winsound
 
 from PySide6.QtCore import QObject, Signal
@@ -233,6 +234,15 @@ def screen_is_free() -> bool:
     return result != 0 or state.value in (5, 6, 7)  # accepts notifications, quiet time, app
 
 
+def steam_game_is_open() -> bool:
+    """Steam notes in the registry which of its games is open. Only that note is read, never the game."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            return winreg.QueryValueEx(key, "RunningAppID")[0] != 0
+    except OSError:
+        return False
+
+
 class SoundWatcher(QObject):
     """Keeps the sound output ready for the next recording: checks it between games, repairs it, and reports its state.
 
@@ -255,7 +265,7 @@ class SoundWatcher(QObject):
         self._output = ""  # the output that was checked last
         self._used = False  # has any program used the output since then? If not, nothing can have changed.
         self._checked_at = -math.inf
-        self._repaired_at = -math.inf
+        self._late_repair_at = -math.inf  # last repair while a game was already open
         self._repair_tried_at = -math.inf
         self._bad_output = ""
         self._other_since: float | None = None
@@ -300,11 +310,11 @@ class SoundWatcher(QObject):
         self._silence.clear()
 
         if recording:
-            # Steam opened the output when the game started, up to a minute ago. What was wrong then stays wrong.
+            # Steam opened the output when the game started, up to 45 seconds ago. What was wrong then stays wrong.
             if silence:
                 self._report("bad_now", now)
             elif started or asked:
-                too_late = self._state == "bad_now" or now - self._repaired_at < 60.0
+                too_late = self._state == "bad_now" or now - self._late_repair_at < 60.0
                 self._report("bad_now" if too_late or self._clock_is_wrong() else "ok", now)
             return
 
@@ -334,7 +344,9 @@ class SoundWatcher(QObject):
         else:
             self._repair_tried_at = now
             if self._repair():
-                self._repaired_at = now
+                game_open = steam_game_is_open()
+                logger.info("Sound check: a game was %sopen during the repair", "" if game_open else "not ")
+                self._late_repair_at = now if game_open else -math.inf
                 self._report("repaired", now)
             else:
                 self._bad_output = output

@@ -50,6 +50,7 @@ class SoundWatcherTests(unittest.TestCase):
     def setUp(self) -> None:
         self.output = FakeOutput()
         use(self, self.output)
+        self.game_open = self.enterContext(patch.object(sound, "steam_game_is_open", return_value=False))
         self.watcher = sound.SoundWatcher(lambda: "")
         self.states: list[str] = []
         self.watcher.checked.connect(lambda state, _time: self.states.append(state))
@@ -130,10 +131,18 @@ class SoundWatcherTests(unittest.TestCase):
         self.output.error = WRONG
         self.assertEqual(self.tick(60), "repaired")
 
-    def test_repair_after_steam_has_opened_the_output_comes_too_late(self) -> None:
+    def test_closing_apex_and_starting_it_again_after_the_alarm_works_without_a_new_alarm(self) -> None:
+        self.tick(0)
         self.output.error = WRONG
-        self.assertEqual(self.tick(0), "repaired")  # the game may be loading already
+        self.assertEqual(self.tick(30, playing=True), "bad_now")
+        self.assertEqual(self.tick(60), "repaired")  # green, so the player starts Apex right away
+        self.assertEqual(self.tick(80, playing=True), "ok")
+
+    def test_repair_while_a_game_is_already_open_comes_too_late_for_it(self) -> None:
+        self.output.error, self.game_open.return_value = WRONG, True
+        self.assertEqual(self.tick(0), "repaired")
         self.assertEqual(self.tick(40, playing=True), "bad_now")
+        self.game_open.return_value = False
         self.assertEqual(self.tick(100), "ok")
         self.assertEqual(self.tick(200, playing=True), "ok")
 
