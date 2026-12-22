@@ -95,19 +95,18 @@ def _open(output: _Com, interface: ctypes.Array) -> _Com:
 class _Stream:
     """A stream on the sound output that all programs can share. It plays silence, or receives sound with loopback."""
 
-    def __init__(self, output: _Com, *, loopback: bool = False, shortest: bool | None = None) -> None:
+    def __init__(self, output: _Com, *, loopback: bool = False, shortest: bool = False) -> None:
         self.client = _open(output, _IID_CLIENT3)
         sound_format = c_void_p()
         self.client.call(8, byref(sound_format))  # GetMixFormat
         try:
-            if shortest is None:
+            if not shortest:
                 flags = c_uint32(_LOOPBACK if loopback else 0)
                 self.client.call(3, c_int(0), flags, c_int64(2_000_000), c_int64(0), sound_format, None)  # Initialize, 0.2 s
             else:
                 periods = [c_uint32() for _ in range(4)]  # normal, step, shortest, longest
                 self.client.call(18, sound_format, *map(byref, periods))  # GetSharedModeEnginePeriod
-                period = periods[2] if shortest else periods[0]
-                self.client.call(20, c_uint32(0), period, sound_format, None)  # InitializeSharedAudioStream
+                self.client.call(20, c_uint32(0), periods[2], sound_format, None)  # InitializeSharedAudioStream
         finally:
             _OLE32.CoTaskMemFree(sound_format)
         self.buffer = self.client.get(14, _IID_RECORD if loopback else _IID_PLAY)  # GetService
@@ -193,12 +192,12 @@ def clock_error() -> float:
     return statistics.median(errors)
 
 
-def play_silence(*, shortest: bool) -> None:
-    """Play half a second of silence with the shortest or the normal period.
+def play_silence() -> None:
+    """Play half a second of silence with the shortest period.
 
     When the period changes, Windows sets the output up again, and its time stamps start from the right time.
     """
-    stream = _Stream(_output(), shortest=shortest)
+    stream = _Stream(_output(), shortest=True)
     stream.fill_with_silence()
     stream.start()
     end = time.monotonic() + 0.5
@@ -358,11 +357,13 @@ class SoundWatcher(QObject):
 
     def _repair(self) -> bool:
         logger.warning("Sound check: the time stamps of the sound output are wrong, trying to repair them")
-        for shortest in (True, False):
-            play_silence(shortest=shortest)
+        try:
+            play_silence()
             if not self._clock_is_wrong():
-                logger.info("Sound check: repaired with the %s period", "shortest" if shortest else "normal")
+                logger.info("Sound check: repaired")
                 return True
+        except OSError as exc:  # must not hide the fault that was just found
+            logger.warning("Sound check: %s", exc)
         logger.warning("Sound check: the repair did not work")
         return False
 

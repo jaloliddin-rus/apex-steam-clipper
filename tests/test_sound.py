@@ -24,7 +24,7 @@ class FakeOutput:
         self.id = "headphones"
         self.in_use = True
         self.error = 0.004
-        self.repaired_by: bool | None = True  # the shortest period, the normal one (False), or nothing (None)
+        self.repair_works = True
         self.checks = 0
         self.repairs = 0
 
@@ -35,9 +35,9 @@ class FakeOutput:
         self.checks += 1
         return self.error if self.id == "headphones" else 0.004
 
-    def play_silence(self, *, shortest: bool) -> None:
+    def play_silence(self) -> None:
         self.repairs += 1
-        if shortest == self.repaired_by:
+        if self.repair_works:
             self.error = 0.004
 
 
@@ -84,19 +84,20 @@ class SoundWatcherTests(unittest.TestCase):
         self.output.in_use, self.output.error = True, WRONG
         self.assertEqual(self.tick(4000), "repaired")
 
-    def test_second_way_to_repair(self) -> None:
-        self.output.error, self.output.repaired_by = WRONG, False
-        self.assertEqual(self.tick(0), "repaired")
-        self.assertEqual(self.output.repairs, 2)
+    def test_fault_is_reported_even_if_windows_refuses_the_repair(self) -> None:
+        self.output.error = WRONG
+        with patch.object(sound, "play_silence", side_effect=OSError("a program does not let go of the format")) as repair:
+            self.assertEqual([self.tick(now) for now in range(0, 60, 5)], ["bad"] * 12)
+        repair.assert_called_once()
 
     def test_failed_repair_turns_green_only_when_the_headphones_are_plugged_in_again(self) -> None:
-        self.output.error, self.output.repaired_by = WRONG, None
+        self.output.error, self.output.repair_works = WRONG, False
         self.assertEqual(self.tick(0), "bad")
         for now in range(5, 60, 5):
             self.assertEqual(self.tick(now), "bad")
-        self.assertEqual(self.output.repairs, 2)  # tried again only once a minute
+        self.assertEqual(self.output.repairs, 1)  # tried again only once a minute
         self.tick(60)
-        self.assertEqual(self.output.repairs, 4)
+        self.assertEqual(self.output.repairs, 2)
 
         self.output.id = ""  # unplugged, nothing else to play on
         self.assertEqual(self.tick(65), "waiting")
@@ -106,14 +107,14 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.tick(75), "ok")
 
     def test_headphones_in_another_socket_count_as_a_new_output_after_15_seconds(self) -> None:
-        self.output.error, self.output.repaired_by = WRONG, None
+        self.output.error, self.output.repair_works = WRONG, False
         self.tick(0)
         self.output.id = "headphones in another socket"
         self.assertEqual([self.tick(now) for now in (5, 10, 15)], ["waiting"] * 3)
         self.assertEqual(self.tick(20), "ok")
 
     def test_still_wrong_after_plugging_in_again_is_bad(self) -> None:
-        self.output.error, self.output.repaired_by = WRONG, None
+        self.output.error, self.output.repair_works = WRONG, False
         self.tick(0)
         self.output.id = ""
         self.tick(5)
