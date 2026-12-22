@@ -11,7 +11,7 @@ import time
 from PySide6.QtCore import QThread, Signal
 
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
-from apex_clipper.cli import scan_and_record, scan_session
+from apex_clipper.cli import scan_and_record
 from apex_clipper.config import AppConfig
 from apex_clipper.detector import ClipWindow
 from apex_clipper.steam import (
@@ -340,7 +340,6 @@ class WatcherWorker(QThread):
         self._warn_deleted_start(sess, cache.last_chunk(sess.session_id))
         saved_before = len(saved_tags)
         res = scan_and_record(
-            scan_session,
             sess,
             cache,
             Path(cfg.output_dir),

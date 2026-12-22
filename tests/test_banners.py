@@ -149,14 +149,16 @@ class KeywordPositionTests(unittest.TestCase):
 def spectate_strip(frame_h: int = 1080, frame_w: int = 1920, color=(255, 44, 14), bar: bool = True) -> np.ndarray:
     """The checked part of a frame with game picture, name plate with a colored top edge, black bar."""
     s = frame_h / 1080.0
-    frame = np.random.default_rng(1).integers(60, 200, (frame_h, frame_w, 3), dtype=np.uint8)
+    top = int(SPECTATE_STRIP_NORM[1] * frame_h) & ~1
+    frame = np.zeros((frame_h, frame_w, 3), np.uint8)
+    frame[top:] = np.random.default_rng(1).integers(60, 200, (frame_h - top, frame_w, 3), dtype=np.uint8)
     if bar:
         frame[round(1016 * s) :] = 0
     if color is not None:
         left, right = round(frame_w / 2 - 165 * s), round(frame_w / 2 + 165 * s)
         frame[round(970 * s) : round(1016 * s), left:right] = 8
         frame[round(970 * s) : round(977 * s), left:right] = color[::-1]
-    return frame[int(SPECTATE_STRIP_NORM[1] * frame_h) & ~1 :]
+    return frame[top:]
 
 
 class SpectatingTests(unittest.TestCase):

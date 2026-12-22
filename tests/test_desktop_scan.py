@@ -144,7 +144,7 @@ class DesktopScanTests(unittest.TestCase):
             with (
                 patch("apex_clipper.worker.latest_any_recording_mtime", side_effect=[0, time.time()]),
                 patch("apex_clipper.worker.discover_sessions", return_value=[make_session(Path(tmp))]),
-                patch("apex_clipper.worker.scan_session") as scan,
+                patch("apex_clipper.cli.scan_session") as scan,
             ):
                 worker._scan_pending_background(cfg)
                 scan.assert_not_called()
@@ -162,7 +162,7 @@ class DesktopScanTests(unittest.TestCase):
                 with (
                     patch("apex_clipper.worker.discover_sessions", return_value=[first, second]),
                     patch("apex_clipper.detector.ApexDetector"),
-                    patch("apex_clipper.worker.scan_session", side_effect=outcomes),
+                    patch("apex_clipper.cli.scan_session", side_effect=outcomes),
                 ):
                     worker._scan_pending_background(cfg)
                 failures = 2 if all_failed else 1

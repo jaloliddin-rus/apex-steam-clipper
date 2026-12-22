@@ -1541,20 +1541,11 @@ def probe_mp4_duration_fast(mp4_path: Path) -> float:
     return 0.0
 
 
-def probe_duration_sec(mp4_path: Path) -> float:
-    """Return video duration in seconds (fast pure-Python MP4 header parse, FFmpeg fallback)."""
-    fast = probe_mp4_duration_fast(Path(mp4_path))
-    if fast > 0.0:
-        return fast
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    try:
-        resolved = Path(mp4_path).resolve()
-    except OSError:
-        return 0.0
-    cmd = [ffmpeg_exe, "-hide_banner", "-protocol_whitelist", "file", "-i", str(resolved)]
+def _ffmpeg_info(mp4_path: Path) -> str:
+    """Return what FFmpeg prints about a clip, or an empty text if it cannot be read."""
     try:
         proc = subprocess.Popen(
-            cmd,
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-protocol_whitelist", "file", "-i", str(Path(mp4_path).resolve())],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1563,20 +1554,27 @@ def probe_duration_sec(mp4_path: Path) -> float:
             creationflags=_NO_WINDOW,
         )
     except OSError:
-        return 0.0
+        return ""
     _register_proc(proc)
     try:
-        _out, err = proc.communicate(timeout=20)
+        return proc.communicate(timeout=20)[1] or ""
     except (subprocess.TimeoutExpired, OSError):
         try:
             proc.kill()
             proc.communicate(timeout=2)
         except OSError:
             pass
-        return 0.0
+        return ""
     finally:
         _unregister_proc(proc)
-    m = _DURATION_RE.search(err or "")
+
+
+def probe_duration_sec(mp4_path: Path) -> float:
+    """Return video duration in seconds (fast pure-Python MP4 header parse, FFmpeg fallback)."""
+    fast = probe_mp4_duration_fast(Path(mp4_path))
+    if fast > 0.0:
+        return fast
+    m = _DURATION_RE.search(_ffmpeg_info(mp4_path))
     if not m:
         return 0.0
     h, mins, secs = int(m.group(1)), int(m.group(2)), float(m.group(3))
@@ -1585,19 +1583,7 @@ def probe_duration_sec(mp4_path: Path) -> float:
 
 def probe_no_sound(mp4_path: Path) -> bool:
     """Return True if an exported clip's sound track is only silence (Steam's silent AAC is about 2 kb/s)."""
-    try:
-        proc = subprocess.run(
-            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-protocol_whitelist", "file", "-i", str(Path(mp4_path).resolve())],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            creationflags=_NO_WINDOW,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    m = _AUDIO_KBPS_RE.search(proc.stderr or "")
+    m = _AUDIO_KBPS_RE.search(_ffmpeg_info(mp4_path))
     return m is not None and int(m.group(1)) < 20
 
 

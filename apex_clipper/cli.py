@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from functools import partial
 import logging
 import math
@@ -72,7 +71,7 @@ def session_output_folder_name(session: SteamSession) -> str:
     return cleaned
 
 
-def _clip_filename(session: SteamSession, win: ClipWindow) -> str:
+def _clip_filename(session: SteamSession, start_sec: float, tag: str) -> str:
     # Strip leading bg_1172470_, fg_1172470_, or clip_1172470_ for cleaner names
     short_id = session.session_id
     for prefix in (f"bg_{APEX_APP_ID}_", f"fg_{APEX_APP_ID}_", f"clip_{APEX_APP_ID}_"):
@@ -80,9 +79,9 @@ def _clip_filename(session: SteamSession, win: ClipWindow) -> str:
             short_id = short_id[len(prefix):]
     short_id = re.sub(r"[^A-Za-z0-9_\-]", "_", short_id) or "session"
     # Count from the real start of the recording, so the name stays the same after Steam deletes old chunks.
-    idx = session.chunk_index_for_time(win.start_sec)
-    start_sec = (session.video_chunks[idx][0] - 1) * session.seg_duration + win.start_sec - session.chunk_start_sec(idx)
-    return f"apex_{short_id}_{_fmt_ts(max(0.0, start_sec))}_{win.summary_tag()}.mp4"
+    idx = session.chunk_index_for_time(start_sec)
+    start_sec += (session.video_chunks[idx][0] - 1) * session.seg_duration - session.chunk_start_sec(idx)
+    return f"apex_{short_id}_{_fmt_ts(max(0.0, start_sec))}_{tag}.mp4"
 
 
 def _is_spectated(session: SteamSession, t_sec: float) -> bool:
@@ -142,7 +141,7 @@ def scan_session(
     )
     fight_gap = max(merge_gap, pre_sec + post_sec)
     total_chunks = len(session.video_chunks)
-    first_num = session.video_chunks[min(start_chunk_index, total_chunks - 1)][0]
+    first_num = session.video_chunks[start_chunk_index][0]
     done_through = first_num - 1
 
     def interrupted() -> bool:
@@ -257,7 +256,7 @@ def scan_session(
                 raise OSError(f"Refusing to export into a symlink or junction folder: {session_dir}")
             # Below 0 when Steam deleted the first seconds before the fight (or the recording starts with it).
             wanted_start = win.events[0].time_sec - pre_sec
-            out_path = session_dir / _clip_filename(session, replace(win, start_sec=wanted_start))
+            out_path = session_dir / _clip_filename(session, wanted_start, win.summary_tag())
             if not session.video_chunks[session.chunk_index_for_time(win.events[-1].time_sec)][1].exists():
                 lost += 1
                 print(f"  lost {out_path.name}: Steam already deleted this part of the recording | {ev_desc}", flush=True)
@@ -306,7 +305,6 @@ def scan_session(
 
 
 def scan_and_record(
-    scan: Callable[..., list[tuple[ClipWindow, Path | None]] | None],
     session: SteamSession,
     cache: SessionCache,
     output_dir: Path,
@@ -317,10 +315,7 @@ def scan_and_record(
     speed_mode: str,
     **options,
 ) -> list[tuple[ClipWindow, Path | None]] | None:
-    """Scan the part of a session that is not scanned yet (everything with force) and record each finished block.
-
-    scan is scan_session, passed in so that every caller's own name for it can be patched in tests.
-    """
+    """Scan the part of a session that is not scanned yet (everything with force) and record each finished block."""
     # Stopping a forced re-scan half-way must not make a finished session look unscanned: record it once at the end.
     at_end = force and cache.get(session.session_id) is not None
     done_through: int | None = None
@@ -340,7 +335,7 @@ def scan_and_record(
         if not at_end:
             save(through, results)
 
-    res = scan(
+    res = scan_session(
         session,
         output_dir,
         detector,
@@ -400,7 +395,6 @@ def _run_scan(args: argparse.Namespace) -> int:
 
         try:
             res = scan_and_record(
-                scan_session,
                 sess,
                 cache,
                 output_dir,
@@ -465,7 +459,6 @@ def _run_watch(args: argparse.Namespace) -> int:
                     for sess in pending:
                         try:
                             res = scan_and_record(
-                                scan_session,
                                 sess,
                                 cache,
                                 output_dir,
