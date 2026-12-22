@@ -101,6 +101,7 @@ from apex_clipper.steam_config import (
     VALID_QUALITY_KEYS,
     VIDEO_MAX_HEIGHTS,
     VdfParseError,
+    changed_recording_fields,
     check_steam_write_ready,
     disk_use_label,
     is_steam_running,
@@ -238,6 +239,9 @@ QPushButton#SteamApplyBtn:disabled {
 QLabel#SettingsStatus {
     color: #22c55e;
     font-weight: 600;
+}
+QLabel#SettingsStatus[warn="true"] {
+    color: #fbbf24;
 }
 QPushButton#DangerBtn {
     background-color: #3a1d22;
@@ -700,6 +704,9 @@ QPushButton#SteamApplyBtn:disabled {
 QLabel#SettingsStatus {
     color: #15803d;
     font-weight: 600;
+}
+QLabel#SettingsStatus[warn="true"] {
+    color: #b45309;
 }
 QPushButton#DangerBtn {
     background-color: #fff1f2;
@@ -1874,7 +1881,10 @@ class MainWindow(QMainWindow):
         self._thumb_thread: threading.Thread | None = None
         self._steam_accounts: list[SteamAccount] = []
         self._steam_account_readable: bool = True
-        self._steam_form_dirty: bool = False
+        self._steam_form_dirty: bool = False  # the player changed something that is not applied
+        self._steam_file: SteamGameRecordingSettings | None = None  # Steam's file when it was read for the page
+        self._steam_page_loaded: tuple[SteamGameRecordingSettings, bool] | None = None  # what the page showed then
+        self._h265_waits_for_gpu = False  # it was chosen before the player switched GPU encoding off
         self._steam_banner_dismissed: bool = False
         self._warnings: list[tuple[str, str]] = []  # (kind, message), newest last
         self._sound_state = "unknown"
@@ -2552,12 +2562,14 @@ class MainWindow(QMainWindow):
 
         save_row = QHBoxLayout()
         save_row.setSpacing(10)
-        btn_save = QPushButton("Save App Settings")
-        btn_save.setObjectName("PrimaryBtn")
-        btn_save.clicked.connect(self._save_settings)
+        self.btn_save_settings = QPushButton("Save App Settings")
+        self.btn_save_settings.setObjectName("PrimaryBtn")
+        self.btn_save_settings.setEnabled(False)
+        self.btn_save_settings.clicked.connect(self._save_settings)
         self.btn_reset_defaults = QPushButton("Reset to Recommended")
         self.btn_reset_defaults.setToolTip(
-            "Reset scan, timing, hardware, and tray settings to recommended defaults for your PC (keeps your folder paths)."
+            "Reset scan, timing, hardware, and tray settings to the recommended values. "
+            "Your folders and the start with Windows stay as they are."
         )
         self.btn_reset_defaults.clicked.connect(self._reset_settings_to_defaults)
         self.btn_run_setup = QPushButton("Run Setup Guide...")
@@ -2565,12 +2577,14 @@ class MainWindow(QMainWindow):
         self.btn_run_setup.clicked.connect(self._run_setup_guide)
         self.settings_status = QLabel("")
         self.settings_status.setObjectName("SettingsStatus")
-        save_row.addWidget(btn_save)
+        self.settings_status.setWordWrap(True)
+        save_row.addWidget(self.btn_save_settings)
         save_row.addWidget(self.btn_reset_defaults)
         save_row.addWidget(self.btn_run_setup)
         save_row.addWidget(self.settings_status, 1)
         outer.addLayout(save_row)
-        self._connect_settings_status_clearers()
+        self._saved_app_form = self._app_form()
+        self._connect_app_fields()
         self._update_speed_dependent_controls()
         return tab
 
@@ -2651,8 +2665,17 @@ class MainWindow(QMainWindow):
         min_field.layout().insertWidget(2, self.lbl_steam_cost)
         form.addRow(self._aligned_label("Recording Length:", steam_label_w), min_field)
 
+        self.cmb_steam_audio = QComboBox()
+        for a_val, a_label in AUDIO_OPTIONS:
+            self.cmb_steam_audio.addItem(a_label, a_val)
+        self.cmb_steam_audio.setMaximumWidth(400)
+        form.addRow(
+            self._aligned_label("Audio Source:", steam_label_w),
+            self._with_info(self.cmb_steam_audio, "steam_audio"),
+        )
+
         self.cb_steam_reenable_apex = QCheckBox(
-            "Apex Legends is disabled in Steam's per-game settings — check to re-enable recording for Apex"
+            "Record Apex again (it is switched off in Steam's settings for single games)"
         )
         self.cb_steam_reenable_apex.setVisible(False)
         form.addRow("", self.cb_steam_reenable_apex)
@@ -2661,7 +2684,7 @@ class MainWindow(QMainWindow):
 
         # --- Advanced Steam Recording Settings (collapsed by default) ---
         self.btn_steam_advanced, self.steam_advanced_box, sadv_form = self._make_advanced_drawer(
-            "Advanced Steam Recording Settings  (Quality, Resolution, FPS, H.265/H.264 Codec, Audio & Mic, Recording Folder)",
+            "Advanced Steam Recording Settings  (Quality, Resolution, FPS, H.265/H.264 Codec, Microphone, Folder)",
             "Hide Advanced Steam Recording Settings",
         )
         sadv_label_w = steam_label_w - 14
@@ -2709,15 +2732,6 @@ class MainWindow(QMainWindow):
         sadv_form.addRow(
             self._aligned_label("Video Codec:", sadv_label_w),
             self._with_info(self.cmb_steam_codec, "steam_codec"),
-        )
-
-        self.cmb_steam_audio = QComboBox()
-        for a_val, a_label in AUDIO_OPTIONS:
-            self.cmb_steam_audio.addItem(a_label, a_val)
-        self.cmb_steam_audio.setMaximumWidth(400)
-        sadv_form.addRow(
-            self._aligned_label("Audio Source:", sadv_label_w),
-            self._with_info(self.cmb_steam_audio, "steam_audio"),
         )
 
         mic_row = QHBoxLayout()
@@ -2804,8 +2818,9 @@ class MainWindow(QMainWindow):
         lay.addLayout(act_row)
 
         caveat = QLabel(
-            "Safety: Changes only write to localconfig.vdf while Steam is completely closed, save a backup of the recording settings first, "
-            "and take effect on next Steam launch. Changing the folder applies to new recordings (existing files are not moved)."
+            "Safety: Only the values that you changed are written to localconfig.vdf, only while Steam is completely closed, and after a "
+            "backup of the recording settings. They take effect on next Steam launch. Changing the folder applies to new recordings "
+            "(existing files are not moved)."
         )
         caveat.setObjectName("MutedHint")
         caveat.setWordWrap(True)
@@ -2834,7 +2849,35 @@ class MainWindow(QMainWindow):
         row.addWidget(btn_up)
         return wrap, btn_down, btn_up
 
-    def _connect_settings_status_clearers(self) -> None:
+    def _app_form(self) -> dict[str, object]:
+        """The app settings as the page shows them, with the names of AppConfig."""
+        return {
+            "recordings_dir": self.ed_rec_dir.text().strip(),
+            "output_dir": self.ed_out_dir.text().strip(),
+            "fps": float(self.sp_fps.value()),
+            "pre_sec": float(self.sp_pre.value()),
+            "post_sec": float(self.sp_post.value()),
+            "merge_gap": float(self.sp_merge.value()),
+            "idle_sec": float(self.sp_idle.value()),
+            "speed_mode": str(self.cmb_speed.currentData() or "accurate"),
+            "decode_device": str(self.cmb_device.currentData() or "auto"),
+            "decode_workers": int(self.cmb_workers.currentData() or 0),
+            "notify_on_clips": self.cb_notify.isChecked(),
+            "minimize_to_tray": self.cb_min_tray.isChecked(),
+            "allow_hardware_detection": self.cb_allow_hw_detect.isChecked(),
+            "autostart": self.cb_autostart.isChecked(),  # not in AppConfig, but in the Registry
+        }
+
+    def _on_app_field_edited(self, *_args) -> None:
+        self.settings_status.clear()
+        self.btn_save_settings.setEnabled(self._app_form() != self._saved_app_form)
+
+    def _mark_saved(self, **values: object) -> None:
+        """These values are saved now, maybe without the Save button."""
+        self._saved_app_form.update(values)
+        self._on_app_field_edited()
+
+    def _connect_app_fields(self) -> None:
         widgets = (
             self.cb_allow_hw_detect,
             self.ed_rec_dir,
@@ -2855,7 +2898,7 @@ class MainWindow(QMainWindow):
             for signal_name in ("textChanged", "currentIndexChanged", "valueChanged", "toggled"):
                 signal = getattr(widget, signal_name, None)
                 if signal is not None:
-                    signal.connect(lambda *_args: self.settings_status.clear())
+                    signal.connect(self._on_app_field_edited)
 
     def _update_speed_dependent_controls(self, _index: int = -1) -> None:
         turbo = self.cmb_speed.currentData() == "turbo"
@@ -2904,6 +2947,8 @@ class MainWindow(QMainWindow):
             if hasattr(self, "worker"):
                 self.worker.update_config(self.cfg)
         self._populate_device_combo(cur_dev)
+        if not checked:
+            self._mark_saved(allow_hardware_detection=False, decode_device=cur_dev)
         self._update_auto_worker_label()
         self._update_app_hw_summary_label()
         if hasattr(self, "lbl_hw_summary"):
@@ -3052,7 +3097,7 @@ class MainWindow(QMainWindow):
         self._sync_steam_watch_timer()
 
     def _sync_steam_watch_timer(self) -> None:
-        should_run = self.isVisible() and not self.isMinimized() and self.tabs.currentIndex() == 2 and not self._quitting
+        should_run = self._settings_tab_open() and not self._quitting
         if should_run:
             if not self._steam_watch_timer.isActive():
                 self._steam_watch_timer.start()
@@ -4180,7 +4225,7 @@ class MainWindow(QMainWindow):
     def _browse_dir(self, line_edit: QLineEdit) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Folder", line_edit.text())
         if chosen:
-            line_edit.setText(chosen)
+            line_edit.setText(str(Path(chosen)))  # Qt writes D:/Recordings, and that would count as a change
 
     def _apply_settings_to_ui(self, cfg: AppConfig, *, autostart: bool | None = None) -> None:
         self.ed_rec_dir.setText(cfg.recordings_dir)
@@ -4224,8 +4269,9 @@ class MainWindow(QMainWindow):
                 self,
                 "Reset to Recommended Defaults",
                 f"Reset scan, clip timing, hardware, sample rate, and tray settings to {mode_note}?\n\n"
-                "Your Steam Recordings Folder and Exported Clips Folder paths will NOT be changed.",
+                "Your folders and 'Start automatically with Windows' stay as they are.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,  # the Reset button has the keyboard after Save has switched itself off
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return False
@@ -4236,62 +4282,95 @@ class MainWindow(QMainWindow):
         defaults.recordings_dir = self.ed_rec_dir.text().strip() or self.cfg.recordings_dir or defaults.recordings_dir
         defaults.output_dir = self.ed_out_dir.text().strip() or self.cfg.output_dir or defaults.output_dir
         defaults.first_run_completed = self.cfg.first_run_completed
-        self._apply_settings_to_ui(defaults, autostart=False)
-        self._save_settings(
+        self._apply_settings_to_ui(defaults)
+        return self._save_settings(
             status_msg=(
                 "Settings reset to recommended defaults for your PC (folder paths kept)."
                 if allow_hw
                 else "Settings reset to standard defaults (folder paths kept)."
             )
         )
-        return True
 
-    def _save_settings(self, _checked: bool = False, *, status_msg: str = "App settings saved.") -> None:
-        rec_dir = self.ed_rec_dir.text().strip() or default_recordings_dir()
-        out_dir = self.ed_out_dir.text().strip() or default_output_dir(rec_dir)
-        if is_unc_or_device_path(rec_dir) or is_unc_or_device_path(out_dir):
-            QMessageBox.warning(
-                self,
-                "Invalid Folder",
-                "Network (UNC) or device paths are not supported for Recordings or Exported Clips folders.",
-            )
-            return
-        self.cfg = replace(
-            self.cfg,
-            recordings_dir=rec_dir,
-            output_dir=out_dir,
-            fps=float(self.sp_fps.value()),
-            pre_sec=float(self.sp_pre.value()),
-            post_sec=float(self.sp_post.value()),
-            merge_gap=float(self.sp_merge.value()),
-            idle_sec=float(self.sp_idle.value()),
-            speed_mode=str(self.cmb_speed.currentData() or "accurate"),
-            decode_device=str(self.cmb_device.currentData() or "auto"),
-            decode_workers=int(self.cmb_workers.currentData() or 0),
-            notify_on_clips=self.cb_notify.isChecked(),
-            minimize_to_tray=self.cb_min_tray.isChecked(),
-            first_run_completed=True,
-            allow_hardware_detection=self.cb_allow_hw_detect.isChecked(),
+    def _recordings_folder_to_use(self, folder: str) -> str | None:
+        """Check a newly chosen folder. None: the player has to choose another one."""
+        res = validate_recordings_folder(folder)
+        if res.status == "invalid":
+            QMessageBox.warning(self, "Steam Recordings Folder", f"{res.headline}\n{res.detail}\n\nNothing was saved.")
+            return None
+        if res.status == "subfolder":
+            folder = res.suggested_root
+            question = f"{res.headline}\n\nUse the main folder instead?\n{folder}"
+        elif res.status == "warning":
+            question = f"{res.headline}\n\n{res.detail}\n\nUse this folder anyway?"
+        else:
+            return folder
+        reply = QMessageBox.question(
+            self, "Steam Recordings Folder", question, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
-        save_config(self.cfg)
-        autostart_ok = True
-        try:
-            set_autostart_enabled(self.cb_autostart.isChecked())
-        except (OSError, ValueError) as exc:
-            autostart_ok = False
-            self.cb_autostart.blockSignals(True)
-            self.cb_autostart.setChecked(is_autostart_enabled())
-            self.cb_autostart.blockSignals(False)
-            QMessageBox.warning(self, "Auto-Start Error", f"Could not update Windows Startup entry:\n{exc}")
-        self._session_source_dir = self.cfg.recordings_dir
+        return folder if reply == QMessageBox.StandardButton.Yes else None
+
+    def _show_settings_status(self, text: str, *, warn: bool = False) -> None:
+        self.settings_status.setText(text)
+        self.settings_status.setProperty("warn", warn)
+        _repolish(self.settings_status)
+
+    def _use_config(self, cfg: AppConfig) -> None:
+        """Save these settings and work with them from now on."""
+        self.cfg = cfg
+        save_config(cfg)
+        self._session_source_dir = cfg.recordings_dir
         self.ed_session_dir.setText(self._session_source_dir)
-        self.worker.update_config(self.cfg)
+        self.worker.update_config(cfg)
         self.refresh_clips()
         self.refresh_sessions()
+
+    def _save_settings(
+        self, _checked: bool = False, *, status_msg: str = "App settings saved.", check_folder: bool = True
+    ) -> bool:
+        form = self._app_form()
+        rec_dir = str(form["recordings_dir"]) or default_recordings_dir()
+        # Only a new folder is checked, so that the rest can be saved while a drive is unplugged
+        if check_folder and rec_dir != self.cfg.recordings_dir:
+            rec_dir = self._recordings_folder_to_use(rec_dir)
+            if rec_dir is None:
+                return False
+        out_dir = str(form["output_dir"]) or default_output_dir(rec_dir)
+        if is_unc_or_device_path(out_dir):
+            QMessageBox.warning(self, "Exported Clips Folder", "Network (UNC) or device paths are not supported.\n\nNothing was saved.")
+            return False
+        if out_dir != self.cfg.output_dir:
+            try:
+                SessionCache(Path(out_dir)).take_over(Path(self.cfg.output_dir))
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    "Exported Clips Folder",
+                    f"Apex Clipper cannot save anything in this folder:\n{out_dir}\n\n{exc.strerror or exc}\n\nNothing was saved.",
+                )
+                return False
+
+        autostart = bool(form.pop("autostart"))
+        form.update(recordings_dir=rec_dir, output_dir=out_dir, first_run_completed=True)
+        self._use_config(replace(self.cfg, **form))
+        warn = False
+        if autostart != self._saved_app_form["autostart"]:
+            try:
+                set_autostart_enabled(autostart)
+            except (OSError, ValueError) as exc:
+                warn = True
+                status_msg = "App settings saved, but not the start with Windows."
+                self.cb_autostart.setChecked(is_autostart_enabled())
+                QMessageBox.warning(self, "Auto-Start Error", f"Could not update Windows Startup entry:\n{exc}")
+        self.ed_rec_dir.setText(rec_dir)
+        self.ed_out_dir.setText(out_dir)
+        self._mark_saved(**self._app_form())
         self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
-        self.settings_status.setText(
-            status_msg if autostart_ok else "App settings saved (Windows Auto-Start failed)."
-        )
+        if self._steam_form_dirty and self._steam_needs_apply():
+            warn = True
+            how = "Close Steam first, then click" if self._last_steam_gate_state in ("steam_running", "file_busy") else "Click"
+            status_msg += f" Your Steam changes are not applied yet. {how} 'Apply to Steam Config'."
+        self._show_settings_status(status_msg, warn=warn)
+        return True
 
     # ---------- First-Run Setup & Steam Game Recording Controls ----------
     def _run_setup_guide(self) -> None:
@@ -4324,7 +4403,7 @@ class MainWindow(QMainWindow):
                 )
                 apply_hardware_defaults_to_config(tuned)
                 self._apply_settings_to_ui(tuned)
-            self._save_settings(status_msg="Updated from Setup Guide.")
+            self._save_settings(status_msg="Updated from Setup Guide.", check_folder=False)  # the guide has checked it
 
     def _open_steam_settings_section(self) -> None:
         self.tabs.setCurrentIndex(2)
@@ -4360,8 +4439,42 @@ class MainWindow(QMainWindow):
         self.notice_bar.setVisible(False)
 
     def _on_steam_field_edited(self, *_args) -> None:
-        self._steam_form_dirty = True
+        self._steam_form_dirty = self._steam_page() != self._steam_page_loaded
         self.lbl_steam_feedback.clear()
+        self.settings_status.clear()
+        self._update_steam_apply_btn()
+
+    def _steam_page(self) -> tuple[SteamGameRecordingSettings, bool]:
+        """The Steam settings as the page shows them, and whether Steam should record Apex again."""
+        hw_encode = self.cb_steam_hw_encode.isChecked()
+        settings = SteamGameRecordingSettings(
+            mode=int(self.cmb_steam_mode.currentData() if self.cmb_steam_mode.currentData() is not None else MODE_OFF),
+            background_minutes=int(self.sp_steam_minutes.value()),
+            video_bitrate=str(self.cmb_steam_quality.currentData() or "preset_default"),
+            video_max_height=int(self.cmb_steam_height.currentData() or 0),
+            max_fps=int(self.cmb_steam_fps.currentData() or 60),
+            background_record_path=self.ed_steam_rec_dir.text().strip(),
+            hardware_encode=hw_encode,
+            enable_h265=hw_encode and (str(self.cmb_steam_codec.currentData() or "h265") == "h265"),
+            audio_option=int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY),
+            record_mic=self.cb_steam_mic.isChecked(),
+            force_mic_mono=self.cb_steam_mic_mono.isChecked(),
+            mic_agc=self.cb_steam_mic_agc.isChecked(),
+            export_codec=int(self.cmb_steam_export_codec.currentData() or EXPORT_CODEC_DEFAULT),
+        )
+        box = self.cb_steam_reenable_apex
+        return settings, box.isEnabled() and box.isChecked()
+
+    def _steam_changes(self) -> set[str]:
+        """Names of the settings that differ between the page and Steam's file."""
+        return changed_recording_fields(self._steam_file, self._steam_page()[0])
+
+    def _steam_needs_apply(self) -> bool:
+        """Something on the page is not in Steam's file, or Steam should record Apex again."""
+        return self._steam_file is not None and (bool(self._steam_changes()) or self._steam_page()[1])
+
+    def _update_steam_apply_btn(self) -> None:
+        self.btn_steam_apply.setEnabled(self._last_steam_gate_state == "ready" and self._steam_needs_apply())
 
     def _browse_steam_rec_dir(self) -> None:
         start = self.ed_steam_rec_dir.text().strip()
@@ -4371,7 +4484,7 @@ class MainWindow(QMainWindow):
                 start = str(acc.default_recordings_dir)
         chosen = QFileDialog.getExistingDirectory(self, "Select Steam Recordings Folder", start or str(Path.home()))
         if chosen:
-            self.ed_steam_rec_dir.setText(chosen)
+            self.ed_steam_rec_dir.setText(str(Path(chosen)))
 
     def _reset_steam_rec_dir(self) -> None:
         self.ed_steam_rec_dir.clear()
@@ -4444,12 +4557,12 @@ class MainWindow(QMainWindow):
         # GameStream hardware encoder & codec are Steam-wide settings independent of BackgroundRecordMode
         self.cb_steam_hw_encode.setEnabled(active)
         hw_on = self.cb_steam_hw_encode.isChecked()
-        if not hw_on:
-            h264_idx = self.cmb_steam_codec.findData("h264")
-            if h264_idx >= 0 and self.cmb_steam_codec.currentIndex() != h264_idx:
-                self.cmb_steam_codec.blockSignals(True)
-                self.cmb_steam_codec.setCurrentIndex(h264_idx)
-                self.cmb_steam_codec.blockSignals(False)
+        # H.265 needs the GPU: show H.264 while GPU encoding is off, and the player's choice again after that
+        if not hw_on and self.cmb_steam_codec.currentData() == "h265" or hw_on and self._h265_waits_for_gpu:
+            self._h265_waits_for_gpu = not hw_on
+            self.cmb_steam_codec.blockSignals(True)
+            self.cmb_steam_codec.setCurrentIndex(self.cmb_steam_codec.findData("h265" if hw_on else "h264"))
+            self.cmb_steam_codec.blockSignals(False)
         self.cmb_steam_codec.setEnabled(active and hw_on)
 
         mic_on = mode_on and self.cb_steam_mic.isChecked()
@@ -4540,6 +4653,7 @@ class MainWindow(QMainWindow):
                 f_idx = self.cmb_steam_fps.findData(gr.max_fps)
             self.cmb_steam_fps.setCurrentIndex(f_idx)
 
+            self._h265_waits_for_gpu = False
             self.cb_steam_hw_encode.setChecked(bool(gr.hardware_encode))
             codec_key = "h265" if (gr.hardware_encode and gr.enable_h265) else "h264"
             c_idx = self.cmb_steam_codec.findData(codec_key)
@@ -4560,6 +4674,7 @@ class MainWindow(QMainWindow):
 
             self.cb_steam_reenable_apex.setVisible(gr.apex_per_game_disabled)
             self.cb_steam_reenable_apex.setChecked(gr.apex_per_game_disabled)
+            self.cb_sync_clipper_dir.setVisible(acc.is_active)
         finally:
             for w in widgets:
                 w.blockSignals(False)
@@ -4585,6 +4700,7 @@ class MainWindow(QMainWindow):
             self.cb_allow_hw_detect.setChecked(True)
             self.cfg.allow_hardware_detection = True
             save_config(self.cfg)
+            self._mark_saved(allow_hardware_detection=True)
 
         existing: SteamGameRecordingSettings | None = None
         try:
@@ -4606,10 +4722,14 @@ class MainWindow(QMainWindow):
 
         self._apply_steam_settings_to_fields(acc, rec)
         self._update_hardware_summary_label(acc)
-        self._steam_form_dirty = True
+        self._on_steam_field_edited()
         color = "#15803d" if self.cfg.theme == "light" else "#38bdf8"
         self.lbl_steam_feedback.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;")
-        self.lbl_steam_feedback.setText(f"{reason} — review or tweak below, then click Apply.")
+        what_now = "review or change them, then click Apply." if self._steam_needs_apply() else "Steam is already set like this."
+        self.lbl_steam_feedback.setText(f"{reason} — {what_now}")
+
+    def _settings_tab_open(self) -> bool:
+        return self.isVisible() and not self.isMinimized() and self.tabs.currentIndex() == 2
 
     def _update_steam_gate_ui(self, *, cached_gate: tuple[bool, str] | None = None) -> None:
         acc = self._selected_steam_account()
@@ -4633,38 +4753,36 @@ class MainWindow(QMainWindow):
             self.btn_steam_apply.setEnabled(False)
             return
 
+        if cached_gate is None and not self._settings_tab_open():
+            return  # the README promises that the list of running programs is only read while this tab is open
         ready, state = cached_gate if cached_gate is not None else check_steam_write_ready(acc.localconfig_path)
         self._last_steam_gate_state = state
         if state == "steam_running":
             self.lbl_steam_gate.setText(
-                "Steam is currently running — you can adjust choices below, and 'Apply to Steam Config' will unlock "
-                "automatically once Steam exits completely (including the system tray icon)."
+                "Steam is running. You can change settings below, and apply them as soon as Steam is closed completely "
+                "(also its icon near the clock)."
             )
             self.lbl_steam_gate.setProperty("gateState", "locked")
-            self.btn_steam_apply.setEnabled(False)
         elif state == "file_busy":
             self.lbl_steam_gate.setText(
                 "Steam is closing and still holding localconfig.vdf — waiting automatically for it to release the file..."
             )
             self.lbl_steam_gate.setProperty("gateState", "locked")
-            self.btn_steam_apply.setEnabled(False)
         elif state == "read_only":
             self.lbl_steam_gate.setText(
                 "Steam localconfig.vdf is read-only or access was denied — check file permissions before applying."
             )
             self.lbl_steam_gate.setProperty("gateState", "unavailable")
-            self.btn_steam_apply.setEnabled(False)
         elif ready:
             self.lbl_steam_gate.setText(
-                "Steam is closed and localconfig.vdf is unlocked — ready to apply changes (a backup will be saved first)."
+                "Steam is closed, so you can change its settings here. A backup is saved before anything is written."
             )
             self.lbl_steam_gate.setProperty("gateState", "ready")
-            self.btn_steam_apply.setEnabled(True)
         else:
             self.lbl_steam_gate.setText("Steam localconfig.vdf is not accessible on disk.")
             self.lbl_steam_gate.setProperty("gateState", "unavailable")
-            self.btn_steam_apply.setEnabled(False)
         _repolish(self.lbl_steam_gate)
+        self._update_steam_apply_btn()
 
     def _poll_steam_live_status(self) -> None:
         """Auto-detect Steam exiting, file-handle release, and fresh localconfig.vdf flushes."""
@@ -4706,6 +4824,7 @@ class MainWindow(QMainWindow):
     def _load_selected_steam_account(self) -> None:
         acc = self._selected_steam_account()
         self._update_hardware_summary_label(acc)
+        self._steam_file = None
         if acc is None:
             self._last_steam_file_sig = None
             self.lbl_steam_status.setText("Steam Not Found")
@@ -4727,6 +4846,7 @@ class MainWindow(QMainWindow):
             self.cmb_steam_account.setEnabled(bool(self._steam_accounts))
             self.btn_steam_apply.setEnabled(False)
             return
+        self._steam_file = gr
         self._steam_account_readable = True
         self._set_steam_controls_enabled(True)
 
@@ -4761,6 +4881,8 @@ class MainWindow(QMainWindow):
 
         self._apply_steam_settings_to_fields(acc, display_gr)
         self._update_hardware_summary_label(acc)
+        self._steam_page_loaded = self._steam_page()
+        self._update_steam_apply_btn()
 
     def _update_steam_warning_banner(self) -> None:
         pgr = None
@@ -4846,8 +4968,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Steam Config Locked", msg)
             return
 
-        rec_path = self.ed_steam_rec_dir.text().strip()
-        if rec_path:
+        new_settings, clear_apex = self._steam_page()
+        changes = self._steam_changes()
+        rec_path = new_settings.background_record_path
+        if rec_path and "background_record_path" in changes:
             if is_unc_or_device_path(rec_path):
                 QMessageBox.warning(self, "Invalid Folder", "Network (UNC) or device paths are not supported for Steam recordings.")
                 return
@@ -4867,27 +4991,10 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, "Could Not Create Folder", f"Failed to create folder:\n{rp}\n\n{exc}")
                     return
 
-        hw_encode = self.cb_steam_hw_encode.isChecked()
-        enable_h265 = hw_encode and (str(self.cmb_steam_codec.currentData() or "h265") == "h265")
-        new_settings = SteamGameRecordingSettings(
-            mode=int(self.cmb_steam_mode.currentData() if self.cmb_steam_mode.currentData() is not None else MODE_OFF),
-            background_minutes=int(self.sp_steam_minutes.value()),
-            video_bitrate=str(self.cmb_steam_quality.currentData() or "preset_default"),
-            video_max_height=int(self.cmb_steam_height.currentData() or 0),
-            max_fps=int(self.cmb_steam_fps.currentData() or 60),
-            background_record_path=rec_path,
-            hardware_encode=hw_encode,
-            enable_h265=enable_h265,
-            audio_option=int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY),
-            record_mic=self.cb_steam_mic.isChecked(),
-            force_mic_mono=self.cb_steam_mic_mono.isChecked(),
-            mic_agc=self.cb_steam_mic_agc.isChecked(),
-            export_codec=int(self.cmb_steam_export_codec.currentData() or EXPORT_CODEC_DEFAULT),
-        )
-        clear_apex = self.cb_steam_reenable_apex.isVisible() and self.cb_steam_reenable_apex.isChecked()
-
         try:
-            backup_path = write_game_recording_settings(acc, new_settings, clear_apex_disable=clear_apex)
+            backup_path = write_game_recording_settings(
+                acc, new_settings, changed_fields=changes, clear_apex_disable=clear_apex
+            )
         except SteamRunningError as exc:
             self._update_steam_gate_ui()
             QMessageBox.warning(self, "Steam Config Locked", str(exc))
@@ -4898,12 +5005,15 @@ class MainWindow(QMainWindow):
 
         self._steam_form_dirty = False
         self._steam_banner_dismissed = False
+        self.settings_status.clear()
 
-        if self.cb_sync_clipper_dir.isChecked():
+        if acc.is_active and self.cb_sync_clipper_dir.isChecked():
             eff_dir = str(new_settings.effective_recordings_dir(acc))
             if eff_dir.rstrip("\\/").lower() != self.cfg.recordings_dir.strip().rstrip("\\/").lower():
+                self._use_config(replace(self.cfg, recordings_dir=eff_dir))
                 self.ed_rec_dir.setText(eff_dir)
-                self._save_settings(status_msg="Apex Clipper folder synced with Steam.")
+                self._mark_saved(recordings_dir=eff_dir)
+                self._show_settings_status("Apex Clipper folder synced with Steam.")
 
         self.refresh_steam_recording_status(reload_fields=True)
         color = "#15803d" if self.cfg.theme == "light" else "#22c55e"
@@ -5064,8 +5174,13 @@ class MainWindow(QMainWindow):
         self.sound_dialog.close()
         if not self.isVisible() or self.isMinimized():
             self.restore_window()
-        self.btn_steam_advanced.setChecked(True)  # the Audio Source is in this part
         self._open_steam_settings_section()
+        QTimer.singleShot(0, self._show_audio_source)  # after the page has its place on the screen
+
+    def _show_audio_source(self) -> None:
+        self.cmb_steam_account.setCurrentIndex(0)  # the active one: the sound check talks about its setting
+        self.settings_scroll.ensureWidgetVisible(self.cmb_steam_audio, 0, 80)
+        self.cmb_steam_audio.setFocus()
 
     def _open_sound_dialog(self) -> None:
         self._update_steam_warning_banner()  # reads Steam's sound setting again

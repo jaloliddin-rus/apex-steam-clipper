@@ -2,15 +2,24 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLineEdit
+from PySide6.QtWidgets import QMessageBox, QPushButton, QWidget
 
-from apex_clipper import steam_config as sc
+from apex_clipper import gui, steam_config as sc
+from apex_clipper.cache import CACHE_FILENAME, SessionCache
+from apex_clipper.config import AppConfig, load_config
+from apex_clipper.hardware import HardwareProfile
 from tests.test_steam_config_and_setup import SAMPLE_LOCALCONFIG_NO_GR, SAMPLE_LOCALCONFIG_WITH_GR
 
 YES, NO = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
@@ -21,6 +30,23 @@ STREAM = '\t"GameStream"\n\t{\n\t\t"HardwareVideoEncode"\t\t"%s"\n\t\t"EnableVid
 
 def with_stream(text: str, encode: str, h265: str) -> str:
     return text.replace('\t"apps"\n', STREAM % (encode, h265) + '\t"apps"\n')
+
+
+def change(widget: QWidget):
+    """Change a field. Returns what puts the old value back."""
+    if isinstance(widget, QLineEdit):
+        old = widget.text()
+        widget.setText(old + "x")
+        return lambda: widget.setText(old)
+    if isinstance(widget, QComboBox):
+        row = widget.currentIndex()
+        widget.setCurrentIndex((row + 1) % widget.count())
+        return lambda: widget.setCurrentIndex(row)
+    if isinstance(widget, QCheckBox):
+        widget.click()
+        return widget.click
+    widget.stepUp()
+    return widget.stepDown
 
 
 class SteamFileTests(unittest.TestCase):
@@ -130,6 +156,487 @@ class SteamFileTests(unittest.TestCase):
             verify = sc.read_game_recording_from_text
             with patch.object(sc, "read_game_recording_from_text", side_effect=[in_file, verify(APEX_ON)]):
                 sc.apply_game_recording_to_vdf_text(SAMPLE_LOCALCONFIG_WITH_GR, in_file, changed_fields=set())
+
+
+class SettingsPageCase(unittest.TestCase):
+    """A window with temporary folders, made-up hardware, and Steam closed. Messages are answered with No."""
+
+    def setUp(self) -> None:
+        self.app = QApplication.instance() or QApplication([])
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        self.enterContext(patch.dict(os.environ, {"APPDATA": str(self.root / "appdata")}))
+        self.steam_runs = self.enterContext(patch.object(sc, "is_steam_running", return_value=False))
+        self.enterContext(patch.object(gui, "is_steam_running", self.steam_runs))
+        self.accounts: list[sc.SteamAccount] = []
+        self.enterContext(patch.object(gui, "list_steam_accounts", side_effect=lambda: list(self.accounts)))
+        self.enterContext(patch.object(gui, "detect_hardware", return_value=HardwareProfile()))
+        self.enterContext(patch.object(gui, "detect_video_devices", return_value=[("auto", "Auto"), ("cpu", "CPU")]))
+        self.windows_start = self.enterContext(patch.object(gui, "is_autostart_enabled", return_value=False))
+        self.set_windows_start = self.enterContext(patch.object(gui, "set_autostart_enabled"))
+        self.question = self.enterContext(patch.object(QMessageBox, "question", return_value=NO))
+        self.warning = self.enterContext(patch.object(QMessageBox, "warning"))
+        self.recordings = self.root / "Recordings"
+        for name in ("video", "timelines", "clips"):
+            (self.recordings / name).mkdir(parents=True)
+        self.clips = self.root / "clips"
+
+    def add_account(
+        self, text: str = APEX_ON, number: str = "10000001", *, active: bool = True, records_to: Path | None = None
+    ) -> Path:
+        """Steam's file of an account. Steam records into the folder that the app watches, if nothing else is said."""
+        folder = self.root / "Steam" / number
+        folder.mkdir(parents=True)
+        file = folder / "localconfig.vdf"
+        file.write_bytes(text.replace("D:\\\\Recordings", str(records_to or self.recordings).replace("\\", "\\\\")).encode())
+        self.accounts.append(sc.SteamAccount(number, file, folder / "gamerecordings", account_name=f"player{number[-1]}", is_active=active))
+        return file
+
+    def window(self, *, tab: int = 2, **settings) -> gui.MainWindow:
+        cfg = AppConfig(**{"recordings_dir": str(self.recordings), "output_dir": str(self.clips), "tray_hint_shown": True} | settings)
+        win = gui.MainWindow(cfg, start_worker=False)
+        self.addCleanup(win.shutdown_for_quit)
+        self.addCleanup(win.hide)
+        win.show()
+        win.tabs.setCurrentIndex(tab)
+        return win
+
+    def status(self, win: gui.MainWindow) -> tuple[str, bool]:
+        return win.settings_status.text(), bool(win.settings_status.property("warn"))
+
+
+class SaveButtonTests(SettingsPageCase):
+    def test_lit_only_while_a_field_differs_from_what_is_saved(self) -> None:
+        win = self.window(pre_sec=15.5)
+        self.assertEqual(win.sp_pre.value(), 16)
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        for name in (
+            "ed_rec_dir", "ed_out_dir", "sp_pre", "sp_post", "sp_merge", "sp_idle", "sp_fps", "cmb_speed", "cmb_device",
+            "cmb_workers", "cb_autostart", "cb_notify", "cb_min_tray", "cb_allow_hw_detect",
+        ):
+            with self.subTest(name):
+                back = change(getattr(win, name))
+                self.assertTrue(win.btn_save_settings.isEnabled())
+                back()
+                self.assertFalse(win.btn_save_settings.isEnabled())
+        QTest.keyClicks(win.ed_out_dir, " ")  # a space at the end is no other folder
+        self.assertFalse(win.btn_save_settings.isEnabled())
+
+    def test_off_again_after_saving_and_the_page_shows_what_was_saved(self) -> None:
+        win = self.window()
+        win.sp_pre.stepUp()
+        win.sp_fps.stepUp()
+        QTest.mouseClick(win.btn_save_settings, Qt.MouseButton.LeftButton)
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        self.assertEqual(self.status(win), ("App settings saved.", False))
+        saved = load_config()
+        self.assertEqual((saved.pre_sec, saved.fps, saved.post_sec), (16.0, 1.5, 8.0))
+        win.sp_pre.stepDown()
+        self.assertTrue(win.btn_save_settings.isEnabled())  # 15 was right before, now 16 is saved
+        self.assertEqual(win.settings_status.text(), "")
+
+        win.ed_out_dir.clear()
+        win.btn_save_settings.click()
+        self.assertEqual(win.ed_out_dir.text(), str(self.recordings / "auto_clips"))
+        self.assertEqual(load_config().output_dir, win.ed_out_dir.text())
+
+    def test_taking_the_hardware_permission_back_is_saved_at_once(self) -> None:
+        win = self.window(allow_hardware_detection=True, decode_device="d3d11va:0")
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        win.cb_allow_hw_detect.click()
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        saved = load_config()
+        self.assertEqual((saved.allow_hardware_detection, saved.decode_device), (False, "auto"))
+        win.cb_allow_hw_detect.click()
+        self.assertTrue(win.btn_save_settings.isEnabled())
+
+    def test_start_with_windows_is_written_only_if_the_player_changed_the_box(self) -> None:
+        self.windows_start.return_value = True
+        win = self.window()
+        self.assertTrue(win.cb_autostart.isChecked())
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        self.question.return_value = YES
+        win.btn_reset_defaults.click()
+        self.assertEqual(self.question.call_args.args[-1], NO)  # so that a second press of the space bar does no harm
+        self.assertEqual(win.sp_pre.value(), 15)
+        self.assertEqual(load_config().pre_sec, 15.0)
+        self.assertTrue(win.cb_autostart.isChecked())
+        self.set_windows_start.assert_not_called()
+
+        win.cb_autostart.click()
+        win.btn_save_settings.click()
+        self.set_windows_start.assert_called_once_with(False)
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        self.set_windows_start.assert_called_once()
+
+        self.set_windows_start.side_effect = OSError("blocked")
+        win.cb_autostart.click()
+        self.windows_start.return_value = False
+        win.btn_save_settings.click()
+        self.assertFalse(win.cb_autostart.isChecked())
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        self.assertEqual(self.status(win), ("App settings saved, but not the start with Windows.", True))
+
+
+class FolderTests(SettingsPageCase):
+    def save_with(self, win: gui.MainWindow, folder: Path | str) -> str:
+        win.ed_rec_dir.setText(str(folder))
+        win.btn_save_settings.click()
+        return win.cfg.recordings_dir
+
+    def test_wrong_recordings_folder_is_not_saved(self) -> None:
+        win = self.window()
+        win.sp_pre.stepUp()
+        for folder, reason in ((self.root / "missing", "does not exist"), ("//server/share", "not supported")):
+            with self.subTest(folder=folder):
+                self.warning.reset_mock()
+                self.assertEqual(self.save_with(win, folder), str(self.recordings))
+                self.assertIn(reason, self.warning.call_args.args[2])
+                self.assertIn("Nothing was saved", self.warning.call_args.args[2])
+                self.assertEqual(win.cfg.pre_sec, 15.0)
+                self.assertEqual(win.settings_status.text(), "")
+                self.assertTrue(win.btn_save_settings.isEnabled())
+        self.assertFalse((self.root / "appdata" / "ApexClipper" / "config.json").exists())
+        self.question.assert_not_called()
+
+    def test_main_folder_is_offered_instead_of_a_folder_inside_it(self) -> None:
+        other = self.root / "Other"
+        for name in ("video", "timelines"):
+            (other / name).mkdir(parents=True)
+        win = self.window()
+        self.assertEqual(self.save_with(win, other / "video"), str(self.recordings))  # answered with No
+        self.assertIn(str(other), self.question.call_args.args[2])
+        self.question.return_value = YES
+        self.assertEqual(self.save_with(win, other / "video"), str(other))
+        self.assertEqual(win.ed_rec_dir.text(), str(other))
+        self.assertEqual(win.ed_session_dir.text(), str(other))
+        self.assertFalse(win.btn_save_settings.isEnabled())
+
+    def test_folder_that_does_not_look_right_is_used_only_after_a_question(self) -> None:
+        empty = self.root / "Empty"
+        empty.mkdir()
+        win = self.window()
+        self.assertEqual(self.save_with(win, empty), str(self.recordings))
+        self.question.return_value = YES
+        self.assertEqual(self.save_with(win, empty), str(empty))
+        self.assertEqual(self.question.call_count, 2)
+        self.assertEqual(self.save_with(win, self.recordings), str(self.recordings))  # a good one needs no question
+        self.assertEqual(self.question.call_count, 2)
+
+    def test_other_settings_can_be_saved_while_the_drive_is_unplugged(self) -> None:
+        win = self.window(recordings_dir=str(self.root / "unplugged"))
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        self.assertEqual(load_config().pre_sec, 16.0)
+        self.warning.assert_not_called()
+        self.question.assert_not_called()
+
+    def test_setup_guide_does_not_ask_twice(self) -> None:
+        empty = self.root / "Empty"
+        empty.mkdir()
+        win = self.window()
+
+        def accept(dialog: gui.FirstRunSetupDialog) -> QDialog.DialogCode:
+            dialog.ed_folder.setText(str(empty))
+            self.assertIn("does not look like", dialog.val_headline.text())  # the player sees it there
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(gui.FirstRunSetupDialog, "exec", accept):
+            win.btn_run_setup.click()
+        self.question.assert_not_called()
+        self.assertEqual(load_config().recordings_dir, str(empty))
+        self.assertEqual(self.status(win), ("Updated from Setup Guide.", False))
+
+    def test_choosing_the_same_folder_again_is_no_change(self) -> None:
+        self.add_account()
+        win = self.window()
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=self.recordings.as_posix()):  # as Qt writes it
+            for field in (win.ed_rec_dir, win.ed_steam_rec_dir):
+                browse = next(b for b in field.parent().findChildren(QPushButton) if b.text() == "Browse...")
+                browse.click()
+                self.assertEqual(field.text(), str(self.recordings))
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+
+    def test_new_clips_folder_takes_the_scan_history_with_it(self) -> None:
+        self.clips.mkdir()
+        (self.clips / CACHE_FILENAME).write_text(json.dumps({"bg_1172470_20261221_220611": 48}), encoding="utf-8")
+        win = self.window()
+        new = self.root / "new" / "clips"
+        win.ed_out_dir.setText(str(new))
+        win.btn_save_settings.click()
+        self.assertEqual(load_config().output_dir, str(new))
+        self.assertEqual(SessionCache(new).last_chunk("bg_1172470_20261221_220611"), 48)
+
+        with patch.object(SessionCache, "take_over") as take_over:
+            win.sp_pre.stepUp()
+            win.btn_save_settings.click()
+        take_over.assert_not_called()
+
+    def test_clips_folder_that_cannot_be_written_is_not_saved(self) -> None:
+        (self.root / "file").write_bytes(b"x")
+        win = self.window()
+        for folder, reason in ((str(self.root / "file" / "clips"), "cannot save anything"), ("//server/share", "not supported")):
+            with self.subTest(folder=folder):
+                self.warning.reset_mock()
+                win.ed_out_dir.setText(folder)
+                win.btn_save_settings.click()
+                self.assertIn(reason, self.warning.call_args.args[2])
+                self.assertIn("Nothing was saved", self.warning.call_args.args[2])
+                self.assertEqual(win.cfg.output_dir, str(self.clips))
+                self.assertTrue(win.btn_save_settings.isEnabled())
+        self.assertFalse((self.root / "appdata" / "ApexClipper" / "config.json").exists())
+
+
+class SteamSettingsTests(SettingsPageCase):
+    def test_apply_is_lit_only_while_something_differs_from_steams_file(self) -> None:
+        self.add_account()
+        win = self.window()
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+        for name in (
+            "cmb_steam_mode", "sp_steam_minutes", "cmb_steam_audio", "cmb_steam_quality", "cmb_steam_height", "cmb_steam_fps",
+            "cb_steam_hw_encode", "cmb_steam_codec", "cb_steam_mic", "cb_steam_mic_mono", "cb_steam_mic_agc",
+            "cmb_steam_export_codec", "ed_steam_rec_dir",
+        ):
+            with self.subTest(name):
+                back = change(getattr(win, name))
+                self.assertTrue(win.btn_steam_apply.isEnabled())
+                self.assertTrue(win._steam_form_dirty)
+                back()
+                self.assertFalse(win.btn_steam_apply.isEnabled())
+                self.assertFalse(win._steam_form_dirty)
+        win.sp_steam_minutes.stepUp()
+        for running, lit in ((True, False), (False, True)):
+            self.steam_runs.return_value = running
+            win._poll_steam_live_status()
+            self.assertEqual(win.btn_steam_apply.isEnabled(), lit)
+        self.assertFalse(win.btn_save_settings.isEnabled())
+
+    def test_nothing_is_lit_after_loading_whatever_the_file_says(self) -> None:
+        for text in (
+            APEX_ON,
+            SAMPLE_LOCALCONFIG_NO_GR,
+            with_stream(APEX_ON, "0", "1"),
+            APEX_ON.replace("120min", "2min").replace('"1080"', '"900"').replace("preset_low", "custom_rate"),
+            APEX_ON.replace('"Audio_Mic"', '"MaxFPS"\t\t"120"\n\t\t"Recording_Audio_Option"\t\t"7"\n\t\t"Audio_Mic"'),
+        ):
+            with self.subTest(text=text):
+                self.accounts.clear()
+                self.add_account(text, str(10000001 + self._subtest_number()))
+                win = self.window()
+                self.assertEqual(win._last_steam_gate_state, "ready")
+                self.assertEqual(win._steam_changes(), set())
+                self.assertFalse(win.btn_steam_apply.isEnabled())
+
+    def _subtest_number(self) -> int:
+        self._number = getattr(self, "_number", 0) + 1
+        return self._number
+
+    def test_apply_writes_only_what_the_player_changed(self) -> None:
+        text = with_stream(APEX_ON, "0", "1").replace("\n", "\r\n")
+        file = self.add_account(text, records_to=self.root / "unplugged")
+        before = file.read_bytes()
+        win = self.window()
+        win.sp_steam_minutes.setValue(240)
+        QTest.mouseClick(win.btn_steam_apply, Qt.MouseButton.LeftButton)
+        self.assertEqual(file.read_bytes(), before.replace(b'"120min"', b'"240min"'))
+        self.assertIn("Saved to Steam config", win.lbl_steam_feedback.text())
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+        self.question.assert_not_called()  # whether to create the missing folder: it was not changed
+
+    def test_values_that_steam_changed_meanwhile_are_kept(self) -> None:
+        file = self.add_account()
+        self.steam_runs.return_value = True
+        win = self.window()
+        win.sp_steam_minutes.setValue(240)
+        changed_in_steam = file.read_bytes().replace(b'"1080"', b'"1440"')
+        file.write_bytes(changed_in_steam)
+        self.steam_runs.return_value = False
+        win._poll_steam_live_status()
+        self.assertEqual(win.sp_steam_minutes.value(), 240)
+        win.btn_steam_apply.click()
+        self.assertEqual(file.read_bytes(), changed_in_steam.replace(b'"120min"', b'"240min"'))
+        self.assertEqual(win.cmb_steam_height.currentData(), 1440)
+
+    def test_page_follows_steams_file_again_after_a_change_was_taken_back(self) -> None:
+        file = self.add_account()
+        win = self.window()
+        change(win.sp_steam_minutes)()
+        file.write_bytes(file.read_bytes().replace(b'"120min"', b'"480min"'))
+        win._poll_steam_live_status()
+        self.assertEqual(win.sp_steam_minutes.value(), 480)
+
+    def test_apply_is_looked_at_again_when_steams_file_changes(self) -> None:
+        file = self.add_account(SAMPLE_LOCALCONFIG_WITH_GR)
+        apex_off = file.read_bytes()
+        win = self.window()
+        for text, lit in ((apex_off.decode().replace(*SWITCH_ON).encode(), False), (apex_off, True)):
+            file.write_bytes(text)
+            os.utime(file, ns=(0, 1_000_000_000 * (1 + lit)))  # both have the same size
+            win._poll_steam_live_status()
+            self.assertEqual(win.btn_steam_apply.isEnabled(), lit)
+
+    def test_box_that_records_apex_again(self) -> None:
+        file = self.add_account(SAMPLE_LOCALCONFIG_WITH_GR)
+        before = file.read_bytes().decode()
+        win = self.window()
+        box = win.cb_steam_reenable_apex
+        self.assertTrue(box.isVisible() and box.isChecked())
+        self.assertTrue(win.btn_steam_apply.isEnabled())
+        box.click()
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+        win.tabs.setCurrentIndex(0)
+        win.tabs.setCurrentIndex(2)
+        self.assertFalse(box.isChecked())  # the player's No is kept
+        box.click()
+        win.cmb_steam_mode.setCurrentIndex(win.cmb_steam_mode.findData(sc.MODE_OFF))
+        self.assertEqual(win._steam_page()[1], False)  # grey now
+        win.cmb_steam_mode.setCurrentIndex(win.cmb_steam_mode.findData(sc.MODE_BACKGROUND))
+        win.btn_steam_apply.click()
+        self.assertEqual(file.read_bytes().decode(), before.replace(*SWITCH_ON))
+        self.assertTrue(box.isHidden())
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+
+    def test_h265_comes_back_when_gpu_encoding_is_ticked_again(self) -> None:
+        self.add_account()
+        win = self.window()
+        codec = win.cmb_steam_codec
+        win.cb_steam_hw_encode.click()
+        self.assertEqual((codec.currentData(), codec.isEnabled()), ("h264", False))
+        win.cb_steam_hw_encode.click()
+        self.assertEqual((codec.currentData(), codec.isEnabled()), ("h265", True))
+        codec.setCurrentIndex(codec.findData("h264"))
+        win.cb_steam_hw_encode.click()
+        win.cb_steam_hw_encode.click()
+        self.assertEqual(codec.currentData(), "h264")  # the player's choice
+
+    def test_recommended_values_for_a_new_steam_count_as_changed(self) -> None:
+        file = self.add_account(SAMPLE_LOCALCONFIG_NO_GR)
+        win = self.window(allow_hardware_detection=True)
+        self.assertTrue(win.btn_steam_apply.isEnabled())
+        self.assertFalse(win._steam_form_dirty)
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        self.assertEqual(self.status(win), ("App settings saved.", False))  # the player changed nothing of Steam
+        shown = win._steam_page()[0]
+        win.btn_steam_apply.click()
+        self.assertEqual(replace(sc.read_game_recording_settings(file), has_section=False), shown)
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+
+    def test_recommend_button_says_whether_there_is_something_to_apply(self) -> None:
+        self.add_account()
+        win = self.window()
+        self.question.return_value = YES  # allows the hardware check, and that is saved at once
+        win.btn_steam_recommend.click()
+        self.assertTrue(load_config().allow_hardware_detection)
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        self.assertIn("click Apply", win.lbl_steam_feedback.text())
+        self.assertTrue(win.btn_steam_apply.isEnabled())
+        win.btn_steam_apply.click()
+        win.btn_steam_recommend.click()
+        self.assertIn("already set like this", win.lbl_steam_feedback.text())
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+
+    def test_save_reminds_of_steam_changes_that_are_not_applied(self) -> None:
+        self.add_account()
+        self.steam_runs.return_value = True
+        win = self.window()
+        win.sp_steam_minutes.stepUp()
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        text, warn = self.status(win)
+        self.assertTrue(warn)
+        self.assertIn("not applied yet. Close Steam first", text)
+        self.assertTrue(win._steam_form_dirty)
+        win.sp_steam_minutes.stepUp()
+        self.assertEqual(win.settings_status.text(), "")
+
+        self.steam_runs.return_value = False
+        win._poll_steam_live_status()
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        text, warn = self.status(win)
+        self.assertTrue(warn)
+        self.assertIn("not applied yet. Click 'Apply", text)
+        win.btn_steam_apply.click()
+        self.assertEqual(win.settings_status.text(), "")
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        self.assertEqual(self.status(win), ("App settings saved.", False))
+
+    def test_watched_folder_follows_only_the_active_account_and_nothing_else_is_saved(self) -> None:
+        steam_folder = self.root / "SteamA"
+        self.add_account(records_to=steam_folder)
+        self.add_account(number="10000002", active=False, records_to=self.root / "SteamB")
+        win = self.window()
+        win.cmb_steam_account.setCurrentIndex(1)
+        self.assertTrue(win.cb_sync_clipper_dir.isHidden())
+        win.sp_steam_minutes.stepUp()
+        win.btn_steam_apply.click()
+        self.assertEqual(win.cfg.recordings_dir, str(self.recordings))
+
+        win.cmb_steam_account.setCurrentIndex(0)
+        self.assertTrue(win.cb_sync_clipper_dir.isVisible())
+        win.cb_sync_clipper_dir.click()  # the player does not want it
+        win.sp_steam_minutes.stepUp()
+        win.btn_steam_apply.click()
+        self.assertEqual(win.cfg.recordings_dir, str(self.recordings))
+        win.cb_sync_clipper_dir.click()
+        win.sp_pre.stepUp()
+        win.sp_steam_minutes.stepUp()
+        win.btn_steam_apply.click()
+        self.assertEqual(win.ed_rec_dir.text(), str(steam_folder))
+        self.assertEqual(win.ed_session_dir.text(), str(steam_folder))
+        self.assertEqual(self.status(win), ("Apex Clipper folder synced with Steam.", False))
+        saved = load_config()
+        self.assertEqual((saved.recordings_dir, saved.pre_sec), (str(steam_folder), 15.0))
+        self.assertTrue(win.btn_save_settings.isEnabled())  # for the 16 seconds
+        win.sp_pre.stepDown()
+        self.assertFalse(win.btn_save_settings.isEnabled())
+        self.question.assert_not_called()
+
+    def test_running_programs_are_only_looked_at_while_the_settings_tab_is_open(self) -> None:
+        self.add_account()
+        win = self.window(tab=0)
+        for tab in (0, 1):
+            win.tabs.setCurrentIndex(tab)
+            win._save_settings()
+            win.refresh_steam_recording_status()
+        self.assertFalse(win._steam_watch_timer.isActive())
+        self.steam_runs.assert_not_called()
+        win.tabs.setCurrentIndex(2)
+        self.steam_runs.assert_called()
+        self.assertTrue(win._steam_watch_timer.isActive())
+        for hide, show in ((win.hide, win.show), (win.showMinimized, win.showNormal)):
+            hide()
+            self.app.sendEvent(win, QEvent(QEvent.Type.WindowStateChange))
+            self.steam_runs.reset_mock()
+            win.refresh_steam_recording_status()
+            self.assertFalse(win._steam_watch_timer.isActive())
+            self.steam_runs.assert_not_called()
+            show()
+            self.app.sendEvent(win, QEvent(QEvent.Type.WindowStateChange))
+            self.assertTrue(win._steam_watch_timer.isActive())
+
+    def test_sound_check_leads_to_the_audio_source_of_the_active_account(self) -> None:
+        self.add_account()
+        self.add_account(number="10000002", active=False)
+        win = self.window(tab=0)
+        win.resize(820, 500)
+        win.cmb_steam_account.setCurrentIndex(1)
+        self.assertFalse(win.steam_advanced_box.isAncestorOf(win.cmb_steam_audio))
+        self.assertNotIn("Audio", win.btn_steam_advanced.text())
+        win.sound_dialog.btn_settings.click()
+        self.app.processEvents()
+        self.assertEqual(win.tabs.currentIndex(), 2)
+        self.assertFalse(win.btn_steam_advanced.isChecked())
+        self.assertEqual(win._selected_steam_account(), self.accounts[0])
+        self.assertIs(win.focusWidget(), win.cmb_steam_audio)
+        view = win.settings_scroll.viewport()
+        top = win.cmb_steam_audio.mapTo(view, win.cmb_steam_audio.rect().topLeft())
+        bottom = win.cmb_steam_audio.mapTo(view, win.cmb_steam_audio.rect().bottomRight())
+        self.assertTrue(view.rect().contains(top) and view.rect().contains(bottom), (top, bottom, view.rect()))
 
 
 if __name__ == "__main__":
