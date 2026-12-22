@@ -114,8 +114,14 @@ from apex_clipper.steam_config import (
 from apex_clipper.worker import WatcherWorker, _plain_duration
 
 logger = logging.getLogger("apex_clipper")
-_CHECK_ICON_PATH = asset_path("check_white.png")
-_CHECK_ICON_RULE = f'image: url("{_CHECK_ICON_PATH.as_posix()}");' if _CHECK_ICON_PATH.exists() else ""
+
+
+def _image_rule(name: str) -> str:
+    path = asset_path(name)
+    return f'image: url("{path.as_posix()}");' if path.exists() else ""
+
+
+_CHECK_ICON_RULE = _image_rule("check_white.png")
 
 DARK_STYLESHEET = """
 QMainWindow, QDialog, QWidget {
@@ -145,7 +151,7 @@ QTabBar::tab {
 }
 QTabBar::tab:selected {
     color: #f8fafc;
-    border-bottom: 2px solid #e63946;
+    border-bottom: 2px solid #d32f3c;
 }
 QTabBar::tab:hover:!selected {
     color: #cbd5e1;
@@ -185,7 +191,7 @@ QListWidget::item:selected:active,
 QListWidget::item:selected:!active {
     background-color: #272d3b;
     color: #f8fafc;
-    border: 1px solid #e63946;
+    border: 1px solid #d32f3c;
 }
 QListWidget::item:hover:!selected {
     background-color: #202530;
@@ -211,17 +217,17 @@ QPushButton:disabled {
     border-color: #232732;
 }
 QPushButton#PrimaryBtn {
-    background-color: #e63946;
-    border-color: #e63946;
+    background-color: #d32f3c;
+    border-color: #d32f3c;
     color: #ffffff;
 }
 QPushButton#PrimaryBtn:hover:enabled {
-    background-color: #f04854;
+    background-color: #b92834;
 }
 QPushButton#PrimaryBtn:disabled {
-    background-color: #3b2329;
-    border-color: #472830;
-    color: #7c686d;
+    background-color: #2f1f24;
+    border-color: #43292f;
+    color: #927a80;
 }
 QPushButton#SteamApplyBtn {
     background-color: #2563eb;
@@ -229,7 +235,7 @@ QPushButton#SteamApplyBtn {
     color: #ffffff;
 }
 QPushButton#SteamApplyBtn:hover:enabled {
-    background-color: #3b82f6;
+    background-color: #1d4ed8;
 }
 QPushButton#SteamApplyBtn:disabled {
     background-color: #1e293b;
@@ -271,6 +277,15 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     border-color: #222631;
     color: #5a657a;
 }
+QComboBox::drop-down {
+    border: none;
+    width: 26px;
+}
+QComboBox::down-arrow {
+    __COMBO_ARROW__
+    width: 12px;
+    height: 12px;
+}
 QComboBox QAbstractItemView {
     background-color: #1b1f28;
     color: #f1f5f9;
@@ -285,7 +300,7 @@ QProgressBar {
     text-align: center;
 }
 QProgressBar::chunk {
-    background-color: #e63946;
+    background-color: #3b82f6;
     border-radius: 4px;
 }
 QSlider::groove:horizontal {
@@ -294,14 +309,14 @@ QSlider::groove:horizontal {
     border-radius: 2px;
 }
 QSlider::handle:horizontal {
-    background: #e63946;
+    background: #d32f3c;
     width: 13px;
     height: 13px;
     margin: -4px 0;
     border-radius: 6px;
 }
 QSlider::sub-page:horizontal {
-    background: #e63946;
+    background: #d32f3c;
     border-radius: 2px;
 }
 QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled {
@@ -322,8 +337,8 @@ QCheckBox::indicator, QTableWidget::indicator {
     background-color: #1b1f28;
 }
 QCheckBox::indicator:checked, QTableWidget::indicator:checked {
-    background-color: #e63946;
-    border-color: #e63946;
+    background-color: #d32f3c;
+    border-color: #d32f3c;
     __CHECK_ICON__
 }
 QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {
@@ -350,7 +365,7 @@ QToolButton#InfoBtn {
 }
 QToolButton#InfoBtn:hover {
     background-color: #2d3444;
-    border-color: #e63946;
+    border-color: #d32f3c;
     color: #f8fafc;
 }
 QToolTip {
@@ -378,8 +393,8 @@ QLabel#StepPill[stepState="done"] {
     color: #86efac;
 }
 QLabel#StepPill[stepState="active"] {
-    background-color: #3a1a20;
-    border: 1px solid #e63946;
+    background-color: #17264a;
+    border: 1px solid #3b82f6;
     color: #ffffff;
 }
 QLabel#StepPill[stepState="pending"] {
@@ -388,6 +403,7 @@ QLabel#StepPill[stepState="pending"] {
     color: #64748b;
 }
 QLabel#StepArrow {
+    background-color: transparent;
     color: #475569;
     font-weight: 700;
 }
@@ -578,7 +594,7 @@ QFrame#AdvancedDrawer QLabel,
 QFrame#AdvancedDrawer QCheckBox {
     background-color: transparent;
 }
-""".replace("__CHECK_ICON__", _CHECK_ICON_RULE)
+""".replace("__CHECK_ICON__", _CHECK_ICON_RULE).replace("__COMBO_ARROW__", _image_rule("combo_arrow_dark.png"))
 
 LIGHT_STYLESHEET = """
 QMainWindow, QDialog, QWidget {
@@ -608,7 +624,7 @@ QTabBar::tab {
 }
 QTabBar::tab:selected {
     color: #111827;
-    border-bottom: 2px solid #e63946;
+    border-bottom: 2px solid #d32f3c;
 }
 QTabBar::tab:hover:!selected {
     color: #334155;
@@ -650,7 +666,7 @@ QListWidget::item:selected:active,
 QListWidget::item:selected:!active {
     background-color: #fff1f2;
     color: #111827;
-    border: 1px solid #e63946;
+    border: 1px solid #d32f3c;
 }
 QListWidget::item:hover:!selected {
     background-color: #eef1f5;
@@ -676,17 +692,17 @@ QPushButton:disabled {
     border-color: #e1e4e9;
 }
 QPushButton#PrimaryBtn {
-    background-color: #e63946;
-    border-color: #e63946;
+    background-color: #d32f3c;
+    border-color: #d32f3c;
     color: #ffffff;
 }
 QPushButton#PrimaryBtn:hover:enabled {
-    background-color: #f04854;
+    background-color: #b92834;
 }
 QPushButton#PrimaryBtn:disabled {
-    background-color: #f5c5c9;
-    border-color: #f1c0c4;
-    color: #ffffff;
+    background-color: #f4e1e3;
+    border-color: #ead0d3;
+    color: #a86f75;
 }
 QPushButton#SteamApplyBtn {
     background-color: #2563eb;
@@ -736,6 +752,15 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     border-color: #dce1e8;
     color: #94a3b8;
 }
+QComboBox::drop-down {
+    border: none;
+    width: 26px;
+}
+QComboBox::down-arrow {
+    __COMBO_ARROW__
+    width: 12px;
+    height: 12px;
+}
 QComboBox QAbstractItemView {
     background-color: #ffffff;
     color: #1f2937;
@@ -750,7 +775,7 @@ QProgressBar {
     text-align: center;
 }
 QProgressBar::chunk {
-    background-color: #e63946;
+    background-color: #2563eb;
     border-radius: 4px;
 }
 QSlider::groove:horizontal {
@@ -759,14 +784,14 @@ QSlider::groove:horizontal {
     border-radius: 2px;
 }
 QSlider::handle:horizontal {
-    background: #e63946;
+    background: #d32f3c;
     width: 13px;
     height: 13px;
     margin: -4px 0;
     border-radius: 6px;
 }
 QSlider::sub-page:horizontal {
-    background: #e63946;
+    background: #d32f3c;
     border-radius: 2px;
 }
 QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled {
@@ -787,8 +812,8 @@ QCheckBox::indicator, QTableWidget::indicator {
     background-color: #ffffff;
 }
 QCheckBox::indicator:checked, QTableWidget::indicator:checked {
-    background-color: #e63946;
-    border-color: #e63946;
+    background-color: #d32f3c;
+    border-color: #d32f3c;
     __CHECK_ICON__
 }
 QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {
@@ -815,7 +840,7 @@ QToolButton#InfoBtn {
 }
 QToolButton#InfoBtn:hover {
     background-color: #e1e6ee;
-    border-color: #e63946;
+    border-color: #d32f3c;
     color: #111827;
 }
 QToolTip {
@@ -843,9 +868,9 @@ QLabel#StepPill[stepState="done"] {
     color: #176b36;
 }
 QLabel#StepPill[stepState="active"] {
-    background-color: #fff0f1;
-    border: 1px solid #e63946;
-    color: #9f1d29;
+    background-color: #e8f0fe;
+    border: 1px solid #2563eb;
+    color: #1d4ed8;
 }
 QLabel#StepPill[stepState="pending"] {
     background-color: #f1f3f6;
@@ -853,6 +878,7 @@ QLabel#StepPill[stepState="pending"] {
     color: #64748b;
 }
 QLabel#StepArrow {
+    background-color: transparent;
     color: #64748b;
     font-weight: 700;
 }
@@ -1043,7 +1069,7 @@ QFrame#AdvancedDrawer QLabel,
 QFrame#AdvancedDrawer QCheckBox {
     background-color: transparent;
 }
-""".replace("__CHECK_ICON__", _CHECK_ICON_RULE)
+""".replace("__CHECK_ICON__", _CHECK_ICON_RULE).replace("__COMBO_ARROW__", _image_rule("combo_arrow_light.png"))
 
 SETTING_INFO: dict[str, tuple[str, str, str]] = {
     "recordings_dir": (
@@ -1291,7 +1317,7 @@ _TAG_RE = re.compile(r"^apex_(\d{8})_(\d{6})_(?:c\d+_)?(\d+m\d+s)_(.+)$")
 _SESSION_TS_RE = re.compile(r"(?:bg|fg|clip)_\d+_(\d{8})_(\d{6})")
 _STATE_COLORS = {
     "watching": "#22c55e",
-    "scanning": "#e63946",
+    "scanning": "#3b82f6",
     "game_active": "#f59e0b",
     "paused": "#64748b",
     "error": "#ef4444",
@@ -2610,13 +2636,16 @@ class MainWindow(QMainWindow):
         hdr.addWidget(title)
         hdr.addWidget(self.lbl_steam_status)
         hdr.addStretch(1)
-        hdr.addWidget(self.btn_steam_recommend)
         lay.addLayout(hdr)
 
         self.lbl_hw_summary = QLabel("")
         self.lbl_hw_summary.setObjectName("MutedHint")
         self.lbl_hw_summary.setWordWrap(True)
-        lay.addWidget(self.lbl_hw_summary)
+        hint_row = QHBoxLayout()  # not beside the status: a long one would make the page too wide for a small window
+        hint_row.setSpacing(10)
+        hint_row.addWidget(self.lbl_hw_summary, 1)
+        hint_row.addWidget(self.btn_steam_recommend)
+        lay.addLayout(hint_row)
 
         self.lbl_steam_gate = QLabel("")
         self.lbl_steam_gate.setObjectName("SteamGateLabel")
@@ -4599,7 +4628,7 @@ class MainWindow(QMainWindow):
     def _update_hardware_summary_label(self, acc: SteamAccount | None = None) -> None:
         if not self.cb_allow_hw_detect.isChecked():
             self.lbl_hw_summary.setText(
-                "Local hardware check is off — enable above (or click 'Use Recommended for My PC') to auto-tune for your GPU, screen, and disk space. Nothing is stored or sent."
+                "Local hardware check is off — enable it above or click the button to auto-tune for your GPU, screen, and disk space. Nothing is stored or sent."
             )
             return
         rec_dir: str | Path | None = self.ed_steam_rec_dir.text().strip()

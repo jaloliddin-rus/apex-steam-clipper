@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
 from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLineEdit
 from PySide6.QtWidgets import QMessageBox, QPushButton, QWidget
@@ -637,6 +639,65 @@ class SteamSettingsTests(SettingsPageCase):
         top = win.cmb_steam_audio.mapTo(view, win.cmb_steam_audio.rect().topLeft())
         bottom = win.cmb_steam_audio.mapTo(view, win.cmb_steam_audio.rect().bottomRight())
         self.assertTrue(view.rect().contains(top) and view.rect().contains(bottom), (top, bottom, view.rect()))
+
+
+class LookTests(SettingsPageCase):
+    def rule(self, sheet: str, selector: str, name: str = "background-color") -> str:
+        return re.search(re.escape(selector) + r" \{[^}]*?(?<![\w-])" + name + r": (#[0-9a-f]{6});", sheet)[1]
+
+    def contrast(self, *colors: str) -> float:
+        light = []
+        for color in colors:
+            parts = [int(color[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+            r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in parts)
+            light.append(0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05)
+        return max(light) / min(light)
+
+    def test_red_is_readable_and_blue_means_that_something_is_going_on(self) -> None:
+        for sheet, blue, back in ((gui.DARK_STYLESHEET, "#3b82f6", "#121418"), (gui.LIGHT_STYLESHEET, "#2563eb", "#f5f6f8")):
+            with self.subTest(blue=blue):
+                self.assertNotIn("#e63946", sheet)
+                self.assertEqual(self.rule(sheet, "QPushButton#PrimaryBtn"), "#d32f3c")
+                self.assertEqual(self.rule(sheet, "QSlider::handle:horizontal", "background"), "#d32f3c")
+                self.assertEqual(self.rule(sheet, "QProgressBar::chunk"), blue)
+                step = 'QLabel#StepPill[stepState="active"]'
+                self.assertIn(f"border: 1px solid {blue};", sheet[sheet.index(step) :].split("}")[0])
+                self.assertGreater(self.contrast(self.rule(sheet, step), self.rule(sheet, step, "color")), 4.5)
+                for button in ("PrimaryBtn", "PrimaryBtn:hover:enabled", "SteamApplyBtn", "SteamApplyBtn:hover:enabled"):
+                    self.assertGreater(self.contrast(self.rule(sheet, f"QPushButton#{button}"), "#ffffff"), 4.5, button)
+                off = "QPushButton#PrimaryBtn:disabled"
+                self.assertGreater(self.contrast(self.rule(sheet, off), self.rule(sheet, off, "color")), 3)
+                for status in ("QLabel#SettingsStatus", 'QLabel#SettingsStatus[warn="true"]'):
+                    self.assertGreater(self.contrast(self.rule(sheet, status, "color"), back), 4.5)
+        self.assertEqual(gui._STATE_COLORS["scanning"], "#3b82f6")
+
+    def test_every_picture_exists_and_is_part_of_the_built_app(self) -> None:
+        for sheet, theme in ((gui.DARK_STYLESHEET, "dark"), (gui.LIGHT_STYLESHEET, "light")):
+            pictures = re.findall(r'url\("([^"]+)"\)', sheet)
+            self.assertIn(f"combo_arrow_{theme}.png", [Path(p).name for p in pictures])
+            self.assertTrue(all(Path(p).is_file() for p in pictures), pictures)
+        root = Path(__file__).resolve().parent.parent
+        spec = (root / "ApexClipper.spec").read_text(encoding="utf-8")
+        for file in (root / "apex_clipper" / "assets").iterdir():
+            self.assertIn(f'("apex_clipper/assets/{file.name}"', spec)
+
+    @unittest.skipUnless(Path("C:/Windows/Fonts/segoeui.ttf").exists(), "needs the font of Windows for the real widths")
+    def test_page_fits_into_the_smallest_window(self) -> None:
+        fonts = [QFontDatabase.addApplicationFont(f"C:/Windows/Fonts/{name}.ttf") for name in ("segoeui", "seguisb", "segoeuib")]
+        self.addCleanup(lambda: [QFontDatabase.removeApplicationFont(number) for number in fonts])
+        self.app.setStyleSheet(gui.DARK_STYLESHEET)
+        self.addCleanup(self.app.setStyleSheet, "")
+        self.add_account(SAMPLE_LOCALCONFIG_WITH_GR)
+        self.add_account(APEX_ON.replace("120min", "1440min").replace("preset_low", "preset_medium"), "10000002", active=False)
+        win = self.window()
+        win.resize(820, 500)
+        for account in (0, 1):  # with the box that records Apex again, and with a long status
+            win.cmb_steam_account.setCurrentIndex(account)
+            for opened in (False, True):
+                win.btn_app_advanced.setChecked(opened)
+                win.btn_steam_advanced.setChecked(opened)
+                self.app.processEvents()
+                self.assertEqual(win.settings_scroll.horizontalScrollBar().maximum(), 0, (account, opened))
 
 
 if __name__ == "__main__":
