@@ -257,7 +257,7 @@ class WarningsUiTests(unittest.TestCase):
             win._delete_selected_sessions()
         trash.assert_called_once()
         forget.assert_called_once_with([name])
-        self.assertIn("Moved 1 session", win.session_feedback.text())
+        self.assertIn("Moved 1 recording", win.session_feedback.text())
 
 
 if __name__ == "__main__":
