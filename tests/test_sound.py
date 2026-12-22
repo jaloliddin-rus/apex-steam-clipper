@@ -96,6 +96,11 @@ class SoundWatcherTests(unittest.TestCase):
         self.output.in_use, self.output.error = True, WRONG
         self.assertEqual(self.tick(4000), "repaired")
 
+    def test_checks_at_once_when_a_game_closes_that_steam_does_not_record(self) -> None:
+        self.tick(0)
+        self.output.in_use, self.output.error = False, WRONG
+        self.assertEqual(self.tick(5), "repaired")
+
     def test_fault_is_reported_even_if_windows_refuses_the_repair(self) -> None:
         self.output.error = WRONG
         with patch.object(sound, "play_silence", side_effect=OSError("a program does not let go of the format")) as repair:
@@ -103,12 +108,13 @@ class SoundWatcherTests(unittest.TestCase):
         repair.assert_called_once()
 
     def test_repair_that_worked_gives_no_alarm_when_the_look_after_it_fails(self) -> None:
-        self.output.error = WRONG
+        self.output.error, self.game_open.return_value = WRONG, True
         with patch.object(sound, "clock_error", side_effect=[WRONG, OSError("busy")]), self.assertRaises(OSError):
             self.tick(0)
         self.watcher._report("unknown", 0)  # what the thread makes of it
         self.assertEqual(self.tick(5), "ok")
         self.assertEqual(self.output.repairs, 1)
+        self.assertEqual(self.tick(40, playing=True), "bad_now")  # but it is not forgotten that it came too late
 
     def test_failed_repair_turns_green_only_when_the_headphones_are_plugged_in_again(self) -> None:
         self.output.error, self.output.repair_works = WRONG, False
@@ -125,6 +131,9 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.tick(70), "waiting")
         self.output.id, self.output.error = "headphones", 0.004
         self.assertEqual(self.tick(75), "ok")
+        self.tick(100, playing=True)
+        self.watcher.report_silence()  # a quiet start: no reason to doubt headphones that were just plugged in
+        self.assertEqual(self.tick(230, playing=True), "ok")
 
     def test_headphones_in_another_socket_count_as_a_new_output_after_15_seconds(self) -> None:
         self.output.error, self.output.repair_works = WRONG, False

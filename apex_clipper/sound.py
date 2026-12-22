@@ -265,7 +265,6 @@ class SoundWatcher(QObject):
         self._used = False  # has any program used the output since then? If not, nothing can have changed.
         self._checked_at = -math.inf
         self._repair_tried_at = -math.inf
-        self._repaired_at = -math.inf
         self._game_was_open = False  # during that repair
         self._bad_output = ""
         self._other_since: float | None = None
@@ -317,7 +316,7 @@ class SoundWatcher(QObject):
             if started or asked or silence or self._state == "unknown":  # until one look worked
                 # A repair just before came too late if a game was already open. Without Steam's note about that, only
                 # the silence tells.
-                since_repair = now - self._repaired_at
+                since_repair = now - self._repair_tried_at
                 too_late = since_repair < 60.0 and self._game_was_open or since_repair < 300.0 and silence
                 wrong = self._state == "bad_now" or too_late or self._clock_is_wrong()
                 self._report("bad_now" if wrong else "ok", now)
@@ -327,6 +326,7 @@ class SoundWatcher(QObject):
         self._used = self._used or in_use
         replugging = self._state in ("bad", "waiting") and output != self._bad_output
         if replugging:
+            self._repair_tried_at = -math.inf  # Steam notices new headphones by itself, so that is never too late
             # Another output, or none, in the meantime does not mean that the headphones work again.
             self._other_since = now if self._other_since is None else self._other_since
             if not output or now - self._other_since < _REPLUG_SEC:
@@ -337,7 +337,8 @@ class SoundWatcher(QObject):
             self._output = ""
             self._report("no_output", now)
             return
-        due = self._used and now - self._checked_at >= _CHECK_SEC
+        # The fault can start when a program stops using the output, so look at once then. Otherwise once a minute.
+        due = self._used and (not in_use or now - self._checked_at >= _CHECK_SEC)
         unsettled = self._state in ("bad", "waiting", "unknown", "bad_now")
         if not (asked or ended or due or unsettled or output != self._output):
             return
@@ -348,10 +349,9 @@ class SoundWatcher(QObject):
             self._bad_output = output
             self._report("bad", now)
         else:
-            self._repair_tried_at = now
+            self._repair_tried_at, self._game_was_open = now, steam_game_is_open()
+            logger.info("Sound check: a game is %sopen during the repair", "" if self._game_was_open else "not ")
             if self._repair():
-                self._repaired_at, self._game_was_open = now, steam_game_is_open()
-                logger.info("Sound check: a game was %sopen during the repair", "" if self._game_was_open else "not ")
                 self._report("repaired", now)
             else:
                 self._bad_output = output
