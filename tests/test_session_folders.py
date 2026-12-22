@@ -198,7 +198,7 @@ class SessionFolderGuiTests(unittest.TestCase):
                 self.assertEqual(win.clip_list.count(), 4)
                 self.assertEqual(win.clip_count_label.text(), "Clips (4)")
                 self.assertEqual(win._current_clip, s2_clip2)
-                self.assertEqual(win.now_playing_label._full_text, f"{s2.name} / {s2_clip2.name}")
+                self.assertEqual(win.now_playing_label.toolTip(), s2_clip2.name)
 
                 # Session dropdown order: All Sessions, newest session folder, older session folder, Main Folder
                 combo_data = [win.cmb_clip_session.itemData(i) for i in range(win.cmb_clip_session.count())]
@@ -210,7 +210,7 @@ class SessionFolderGuiTests(unittest.TestCase):
                 self.assertEqual(win.clip_list.count(), 1)
                 self.assertEqual(win.clip_count_label.text(), "Clips (1 of 4)")
                 self.assertEqual(win._current_clip, loose_clip)
-                self.assertEqual(win.now_playing_label._full_text, loose_clip.name)
+                self.assertEqual(win.now_playing_label.toolTip(), loose_clip.name)
 
                 # Filter to session s1
                 idx_s1 = win.cmb_clip_session.findData(s1.name)

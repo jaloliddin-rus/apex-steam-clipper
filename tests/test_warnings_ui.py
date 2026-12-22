@@ -197,14 +197,14 @@ class WarningsUiTests(unittest.TestCase):
         win = self.window()
         self.assertEqual(win._clip_durations, {"silent.mp4": 6.0, "loud.mp4": 6.0})
         self.wait_for(lambda: len(win._clip_no_sound) == 2)
-        self.assertIn("NO SOUND", win._clip_items[str(silent)].text())
-        self.assertNotIn("NO SOUND", win._clip_items[str(loud)].text())
-        self.assertIn("NO SOUND", win.now_playing_label.toolTip())
+        self.assertIn("No sound", win._clip_items[str(silent)].text())
+        self.assertNotIn("No sound", win._clip_items[str(loud)].text())
+        self.assertIn("No sound", win.now_playing_label._full_text)
 
         fresh = self.add_clip("silent", "fresh.mp4")
         win._on_clip_saved(str(fresh))
         self.wait_for(lambda: len(win._clip_no_sound) == 3)
-        self.assertIn("NO SOUND", win._clip_items[str(fresh)].text())
+        self.assertIn("No sound", win._clip_items[str(fresh)].text())
         win.shutdown_for_quit()
         stored = json.loads((thumbs / "no_sound.json").read_text(encoding="utf-8"))
         self.assertEqual(stored, {"silent.mp4": True, "loud.mp4": False, "fresh.mp4": True})
@@ -212,8 +212,8 @@ class WarningsUiTests(unittest.TestCase):
         with patch.object(gui.MainWindow, "_enqueue_thumbs") as enqueue:
             again = self.window()
         enqueue.assert_not_called()
-        self.assertIn("NO SOUND", again._clip_items[str(silent)].text())
-        self.assertNotIn("NO SOUND", again._clip_items[str(loud)].text())
+        self.assertIn("No sound", again._clip_items[str(silent)].text())
+        self.assertNotIn("No sound", again._clip_items[str(loud)].text())
 
     def test_clip_that_was_replaced_is_checked_again(self):
         clip = self.add_clip("loud", "a.mp4")
@@ -221,7 +221,7 @@ class WarningsUiTests(unittest.TestCase):
         self.wait_for(lambda: win._clip_no_sound and not win._thumb_inflight)
         self.add_clip("silent", "a.mp4")
         win._on_clip_saved(str(clip))
-        self.wait_for(lambda: "NO SOUND" in win._clip_items[str(clip)].text())
+        self.wait_for(lambda: "No sound" in win._clip_items[str(clip)].text())
 
     # ---------- Sessions table ----------
     def test_session_notes_show_only_when_needed(self):

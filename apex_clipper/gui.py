@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import ctypes
 from ctypes import wintypes
 from dataclasses import replace
@@ -15,13 +16,16 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QEvent, QEventLoop, QFile, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QEventLoop, QFile, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFontMetrics, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSlider,
     QAbstractSpinBox,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -34,7 +38,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMenu,
@@ -49,6 +52,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QSystemTrayIcon,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -57,8 +61,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from apex_clipper.cache import SessionCache
-from apex_clipper.clip_info import recording_label
+from apex_clipper.cache import SessionCache, StarredClips
+from apex_clipper.clip_info import recording_label, recording_start
+from apex_clipper.clip_widgets import DARK_RULES, LIGHT_RULES, Clip, ClipItem, ClipList, SeekBar
 from apex_clipper.config import (
     AppConfig,
     apply_hardware_defaults_to_config,
@@ -1319,7 +1324,6 @@ class ElidingLabel(QLabel):
         super().setText(visible)
 
 
-_TAG_RE = re.compile(r"^apex_(\d{8})_(\d{6})_(?:c\d+_)?(\d+m\d+s)_(.+)$")
 _STATE_COLORS = {
     "watching": "#22c55e",
     "scanning": "#3b82f6",
@@ -1379,6 +1383,10 @@ _SOUND_TEXTS = {
 _SOUND_BUTTON_STYLES = {"ok": "WatchToggleOn", "warn": "WarnBtn", "off": "DangerBtn", "unknown": "WatchToggleOff"}
 
 
+DARK_STYLESHEET += DARK_RULES
+LIGHT_STYLESHEET += LIGHT_RULES
+
+
 def _is_cached_thumbnail(path: Path) -> bool:
     return not is_reparse_point(path.parent) and not is_reparse_point(path) and path.is_file()
 
@@ -1396,22 +1404,6 @@ class ClipPoster(QLabel):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawPixmap(target, frame, frame.rect())
         painter.end()
-
-
-class ClickableSlider(QSlider):
-    """Horizontal slider that jumps directly to clicked groove position."""
-
-    clicked_value = Signal(int)
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
-            x = int(event.position().x())
-            val = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), x, max(1, self.width()))
-            self.setValue(val)
-            self.clicked_value.emit(val)
-            event.accept()
-            return
-        super().mousePressEvent(event)
 
 
 def _reveal_in_explorer_win32(path: Path) -> None:
@@ -1453,31 +1445,6 @@ def _fmt_ms(ms: int) -> str:
     sec = max(0, ms // 1000)
     m, s = divmod(sec, 60)
     return f"{m:02d}:{s:02d}"
-
-
-def _format_clip_label(
-    mp4_path: Path,
-    duration_sec: float | None = None,
-    *,
-    size_bytes: int | None = None,
-    mtime: float | None = None,
-    no_sound: bool = False,
-) -> str:
-    if size_bytes is None or mtime is None:
-        st = mp4_path.stat()
-        size_bytes = st.st_size
-        mtime = st.st_mtime
-    size_mb = size_bytes / (1024 * 1024)
-    dur_txt = f"{int(round(duration_sec))}s" if duration_sec and duration_sec > 0 else ""
-    meta = " • ".join(x for x in ("NO SOUND" if no_sound else "", dur_txt, f"{size_mb:.1f} MB") if x)
-    m = _TAG_RE.match(mp4_path.stem)
-    if m:
-        date_s, time_s, _offset_s, tags_s = m.groups()
-        dt_disp = f"{date_s[0:4]}-{date_s[4:6]}-{date_s[6:8]} {time_s[0:2]}:{time_s[2:4]}"
-        tags = tags_s.replace("_", " · ").upper()
-        return f"{tags}\n{dt_disp}\n{meta}"
-    ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-    return f"{mp4_path.stem}\n{ts}\n{meta}"
 
 
 class FirstRunSetupDialog(QDialog):
@@ -1875,13 +1842,14 @@ class MainWindow(QMainWindow):
         self._scan_pending = False
         self._current_clip: Path | None = None
         self._seeking = False
-        self._start_ms = 0  # where to start once the player has opened the clip
         self._volume_save_timer = QTimer(self)
         self._volume_save_timer.setSingleShot(True)
         self._volume_save_timer.setInterval(500)
         self._volume_save_timer.timeout.connect(self._save_player_volume)
-        self._clip_items: dict[str, QListWidgetItem] = {}
-        self._all_clip_entries: list[tuple[Path, int, float, str]] = []
+        self._clip_items: dict[str, ClipItem] = {}  # the clips in the list
+        self._all_clip_entries: list[Clip] = []
+        self._clip_events: dict[str, list[tuple[float, str]]] = {}
+        self._stars = StarredClips(Path(cfg.output_dir))
         self._session_source_dir: str = cfg.recordings_dir
         self._discovered_sessions: list[SteamSession] = []
         self._last_checked_item_row: int | None = None
@@ -1890,11 +1858,11 @@ class MainWindow(QMainWindow):
         self._instance_server = None
         self._suppress_autoplay: bool = False
         self._thumb_epoch: int = 0
-        self._thumb_queue: queue.Queue[tuple[int, Path, Path, bool]] = queue.Queue()
+        self._thumb_queue: queue.Queue[tuple[int, Path, Path, float | None]] = queue.Queue()
         self._thumb_inflight: set[tuple[int, Path]] = set()
         self._failed_thumb_keys: set[str] = set()
-        self._clip_durations: dict[str, float] = {}
-        self._clip_no_sound: dict[str, bool] = {}
+        self._clip_durations = self._load_clip_durations(self._thumbs_dir() / "durations.json")
+        self._clip_no_sound = self._load_clip_no_sound(self._thumbs_dir() / "no_sound.json")
         self._pending_dur_save_dir: Path | None = None
         self._dur_save_timer = QTimer(self)
         self._dur_save_timer.setSingleShot(True)
@@ -2051,11 +2019,8 @@ class MainWindow(QMainWindow):
         self.btn_theme.clicked.connect(self._toggle_theme)
 
         # Scan now comes first: when it goes away, no other button moves under the mouse.
-        buttons = (self.btn_scan_now, self.btn_sound, self.btn_pause, self.btn_open_dir, self.btn_theme)
-        for b in buttons:
+        for b in (self.btn_scan_now, self.btn_sound, self.btn_pause, self.btn_open_dir, self.btn_theme):
             h_lay.addWidget(b)
-        for b in (*buttons, self.btn_pause_scan, self.btn_stop_scan):
-            b.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the keys from the page
 
         main_layout.addWidget(header)
 
@@ -2101,6 +2066,7 @@ class MainWindow(QMainWindow):
 
         # Left: clip gallery list
         left = QWidget()
+        left.setMinimumWidth(340)  # the titles stay readable in the smallest window
         l_lay = QVBoxLayout(left)
         l_lay.setContentsMargins(0, 0, 8, 0)
         l_lay.setSpacing(8)
@@ -2114,47 +2080,64 @@ class MainWindow(QMainWindow):
         top_row.addWidget(btn_refresh)
         l_lay.addLayout(top_row)
 
+        choice_row = QHBoxLayout()
+        choice_row.setSpacing(6)
+        self.cmb_clip_session = QComboBox()
+        self.cmb_clip_session.setAccessibleName("Session")
+        self.cmb_clip_session.addItem("All sessions (0)", "__all__")
+        self.cmb_clip_session.setEnabled(False)
+        self.cmb_clip_session.currentIndexChanged.connect(self._on_clip_choice_changed)
+        self.cmb_clip_sort = QComboBox()
+        self.cmb_clip_sort.setAccessibleName("Order of the clips")
+        self.cmb_clip_sort.setToolTip("Best: squad wipes count most, then knocks, then elims and assists.")
+        self.cmb_clip_sort.addItems(["Newest", "Best", "Longest"])
+        self.cmb_clip_sort.currentIndexChanged.connect(self._on_clip_choice_changed)
+        choice_row.addWidget(self.cmb_clip_session, 1)
+        choice_row.addWidget(self.cmb_clip_sort)
+        l_lay.addLayout(choice_row)
+
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
-        lbl_sess_filter = QLabel("Session:")
-        lbl_sess_filter.setStyleSheet("font-size: 12px; font-weight: 600;")
-        self.cmb_clip_session = QComboBox()
-        self.cmb_clip_session.addItem("All Sessions (0)", "__all__")
-        self.cmb_clip_session.setEnabled(False)
-        self.cmb_clip_session.currentIndexChanged.connect(self._on_clip_session_filter_changed)
-        filter_row.addWidget(lbl_sess_filter)
-        filter_row.addWidget(self.cmb_clip_session, 1)
+        self.clip_filter = QButtonGroup(self)  # one of them is always on
+        for text in ("All", "Wipes", "2+ knocks", "Starred"):
+            btn = QPushButton(text)
+            btn.setObjectName("ClipFilter")
+            btn.setCheckable(True)
+            self.clip_filter.addButton(btn)
+            filter_row.addWidget(btn)
+        self.btn_all_clips = self.clip_filter.buttons()[0]
+        self.btn_all_clips.setChecked(True)
+        self.clip_filter.buttonClicked.connect(self._on_clip_choice_changed)
         l_lay.addLayout(filter_row)
 
-        self.clip_list = QListWidget()
-        self.clip_list.setIconSize(QSize(112, 63))
-        self.clip_list.setSpacing(2)
-        self.clip_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.clip_list = ClipList()
         self.clip_list.currentItemChanged.connect(self._on_clip_selected)
+        self.clip_list.itemClicked.connect(self._on_clip_clicked)
+        self.clip_list.star_clicked.connect(self._on_star_clicked)
+        delete_key = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.clip_list, context=Qt.ShortcutContext.WidgetShortcut)
+        delete_key.activated.connect(self._delete_current_clip)
         l_lay.addWidget(self.clip_list, 1)
 
         self.empty_panel = QWidget()
+        self.empty_panel.setObjectName("FieldWrap")  # transparent
         ep_lay = QVBoxLayout(self.empty_panel)
         ep_lay.setContentsMargins(16, 24, 16, 24)
         ep_lay.setSpacing(14)
         ep_lay.addStretch(1)
 
-        self.empty_label = QLabel(
-            "No clips saved yet.\n\nPick an Apex recording or saved Steam clip\n"
-            "in the Sessions tab to scan for highlights."
-        )
+        self.empty_label = QLabel()
+        self.empty_label.setStyleSheet("background: transparent;")
+        self.empty_label.setWordWrap(True)
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ep_lay.addWidget(self.empty_label)
 
-        self.btn_empty_go_sessions = QPushButton("Go to Sessions to Scan Recordings →")
-        self.btn_empty_go_sessions.setObjectName("PrimaryBtn")
-        self.btn_empty_go_sessions.setMinimumHeight(38)
+        self.btn_empty_go_sessions = QPushButton("Scan older recordings")
         self.btn_empty_go_sessions.clicked.connect(self._open_sessions_tab)
         ep_lay.addWidget(self.btn_empty_go_sessions, alignment=Qt.AlignmentFlag.AlignCenter)
         ep_lay.addStretch(1)
 
         self.empty_panel.setVisible(False)
-        l_lay.addWidget(self.empty_panel, 1)
+        QVBoxLayout(self.clip_list).addWidget(self.empty_panel)  # inside: if the list were hidden, it would lose the keys
 
         # Right: built-in video player
         right = QWidget()
@@ -2180,19 +2163,20 @@ class MainWindow(QMainWindow):
         v_lay.addWidget(self.player_stack)
         r_lay.addWidget(video_frame, 1)
 
+        self.seek_slider = SeekBar()
+        self.seek_slider.setAccessibleName("Place in the clip")
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.sliderPressed.connect(self._on_seek_start)
+        self.seek_slider.sliderReleased.connect(self._on_seek_end)
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
+        r_lay.addWidget(self.seek_slider)
+
         # Controls bar
         ctrl = QHBoxLayout()
         ctrl.setSpacing(10)
         self.btn_play = QPushButton("Play")
         self.btn_play.setMinimumWidth(78)
         self.btn_play.clicked.connect(self._toggle_play)
-
-        self.seek_slider = ClickableSlider(Qt.Orientation.Horizontal)
-        self.seek_slider.setRange(0, 0)
-        self.seek_slider.sliderPressed.connect(self._on_seek_start)
-        self.seek_slider.sliderReleased.connect(self._on_seek_end)
-        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
-        self.seek_slider.clicked_value.connect(self._on_seek_clicked)
 
         self.time_label = QLabel("00:00 / 00:00")
         self.time_label.setStyleSheet("font-family: Consolas, monospace;")
@@ -2202,14 +2186,15 @@ class MainWindow(QMainWindow):
         self.btn_mute.setToolTip("Mute or unmute clip playback.")
         self.btn_mute.clicked.connect(self._toggle_mute)
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setAccessibleName("Volume")
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(0 if self.cfg.player_muted else self.cfg.player_volume)
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
 
         ctrl.addWidget(self.btn_play)
-        ctrl.addWidget(self.seek_slider, 1)
         ctrl.addWidget(self.time_label)
+        ctrl.addStretch(1)
         ctrl.addWidget(self.btn_mute)
         ctrl.addWidget(self.vol_slider)
         r_lay.addLayout(ctrl)
@@ -2234,6 +2219,8 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right)
         splitter.setSizes([360, 740])
         lay.addWidget(splitter, 1)
+        for widget in (*tab.findChildren(QPushButton), self.vol_slider, self.cmb_clip_session, self.cmb_clip_sort):
+            widget.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the player keys from the list
         return tab
 
     def _build_sessions_tab(self) -> QWidget:
@@ -3089,18 +3076,33 @@ class MainWindow(QMainWindow):
         self.tray.show()  # Register the icon even if Windows Explorer is still starting.
 
     def _setup_shortcuts(self) -> None:
-        def _can_use_player_shortcut() -> bool:
-            if self.tabs.currentIndex() != 0 or self._current_clip is None:
-                return False
-            fw = QApplication.focusWidget()
-            return not isinstance(fw, (QLineEdit, QAbstractSpinBox))
+        self._player_keys = [
+            QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_play),
+            QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._seek_relative(-5000)),
+            QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._seek_relative(5000)),
+        ]
+        QApplication.instance().focusChanged.connect(self._update_player_keys)
+        self.tabs.currentChanged.connect(self._update_player_keys)
+        self.tabs.currentChanged.connect(self._give_keys_to_clip_list)
+        for button in self.findChildren(QPushButton):
+            if button.window() is self and not self.tabs.isAncestorOf(button):  # header, scan strip and yellow bars
+                button.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the keys from the page
+        self.clip_list.setFocus()  # else the first button in the header would get the keys
 
-        sc_play = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        sc_play.activated.connect(lambda: self._toggle_play() if _can_use_player_shortcut() else None)
-        sc_back = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
-        sc_back.activated.connect(lambda: self._seek_relative(-5000) if _can_use_player_shortcut() else None)
-        sc_fwd = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
-        sc_fwd.activated.connect(lambda: self._seek_relative(5000) if _can_use_player_shortcut() else None)
+    def _update_player_keys(self, *_args) -> None:
+        """Space, Left and Right belong to the player, but not while they are needed by what has the focus."""
+        needs_keys = (QAbstractButton, QComboBox, QAbstractSlider, QLineEdit, QAbstractSpinBox, QTabBar)
+        for key in self._player_keys:
+            key.setEnabled(
+                self.tabs.currentIndex() == 0
+                and self._current_clip is not None
+                and not isinstance(QApplication.focusWidget(), needs_keys)
+            )
+
+    def _give_keys_to_clip_list(self, tab: int) -> None:
+        """The button that opened the Clips page may be hidden now. Then Qt gives the keys to a button in the header."""
+        if tab == 0 and not self.tabs.isAncestorOf(self.focusWidget()):
+            self.clip_list.setFocus()
 
     # ---------- Window / Tray Lifecycle ----------
     def set_instance_server(self, server) -> None:
@@ -3759,11 +3761,12 @@ class MainWindow(QMainWindow):
 
     def _clip_thumb_path(self, mp4_path: Path, session_key: str | None = None) -> Path:
         sk = self._clip_session_key(mp4_path) if session_key is None else session_key
-        fname = f"{sk}__{mp4_path.stem}.jpg" if sk else f"{mp4_path.stem}.jpg"
+        # .jpg were the small pictures of version 0.1.1 and older
+        fname = f"{sk}__{mp4_path.stem}.jpeg" if sk else f"{mp4_path.stem}.jpeg"
         return self._thumbs_dir() / fname
 
-    def _scan_output_clips(self, out_dir: Path) -> list[tuple[Path, int, float, str]]:
-        entries: list[tuple[Path, int, float, str]] = []
+    def _scan_output_clips(self, out_dir: Path) -> list[Clip]:
+        entries: list[Clip] = []
         if not out_dir.is_dir() or is_reparse_point(out_dir):
             return entries
         try:
@@ -3779,7 +3782,7 @@ class MainWindow(QMainWindow):
                             if not entry.name.lower().endswith(".mp4"):
                                 continue
                             st = entry.stat(follow_symlinks=False)
-                            entries.append((ep, st.st_size, st.st_mtime, ""))
+                            entries.append(Clip(ep, st.st_size, st.st_mtime, ""))
                         elif entry.is_dir(follow_symlinks=False):
                             try:
                                 with os.scandir(ep) as sub_it:
@@ -3792,14 +3795,13 @@ class MainWindow(QMainWindow):
                                         try:
                                             if sub.is_file(follow_symlinks=False):
                                                 st = sub.stat(follow_symlinks=False)
-                                                entries.append((sp, st.st_size, st.st_mtime, entry.name))
+                                                entries.append(Clip(sp, st.st_size, st.st_mtime, entry.name))
                                         except OSError:
                                             continue
                             except OSError:
                                 continue
                     except OSError:
                         continue
-            entries.sort(key=lambda item: item[2], reverse=True)
         except OSError as exc:
             logger.warning("Failed listing clips in %s: %s", out_dir, exc)
             return []
@@ -3811,21 +3813,18 @@ class MainWindow(QMainWindow):
 
     def _rebuild_clip_session_filter(self, *, reset_to_all: bool = False) -> str:
         wanted = "__all__" if reset_to_all else self._active_clip_session_filter()
-        counts: dict[str, int] = {}
-        for _mp4, _sz, _mt, sk in self._all_clip_entries:
-            counts[sk] = counts.get(sk, 0) + 1
-        named_keys = sorted((k for k in counts if k != ""), reverse=True)
-        loose_count = counts.get("", 0)
+        counts = Counter(clip.session for clip in self._all_clip_entries)
+        loose_count = counts.pop("", 0)
         total = len(self._all_clip_entries)
 
         self.cmb_clip_session.blockSignals(True)
         try:
             self.cmb_clip_session.clear()
-            self.cmb_clip_session.addItem(f"All Sessions ({total})", "__all__")
-            for sk in named_keys:
-                self.cmb_clip_session.addItem(f"{sk} ({counts[sk]})", sk)
+            self.cmb_clip_session.addItem(f"All sessions ({total})", "__all__")
+            for sk in sorted(counts, key=lambda name: (recording_start(name) is not None, name), reverse=True):  # newest first
+                self.cmb_clip_session.addItem(f"{recording_label(sk)} ({counts[sk]})", sk)
             if loose_count > 0:
-                self.cmb_clip_session.addItem(f"Main Folder ({loose_count})", "")
+                self.cmb_clip_session.addItem(f"Main folder ({loose_count})", "")
             idx = self.cmb_clip_session.findData(wanted)
             self.cmb_clip_session.setCurrentIndex(idx if idx >= 0 else 0)
             self.cmb_clip_session.setEnabled(total > 0)
@@ -3833,73 +3832,166 @@ class MainWindow(QMainWindow):
             self.cmb_clip_session.blockSignals(False)
         return self._active_clip_session_filter()
 
-    def _on_clip_session_filter_changed(self, _index: int = -1) -> None:
-        self._populate_clip_list(select_newest=False)
+    def _on_clip_choice_changed(self) -> None:
+        self._populate_clip_list()
+        self.clip_list.scrollToTop()
+
+    def _fits_filter(self, clip: Clip) -> bool:
+        session = self._active_clip_session_filter()
+        counts = clip.info.counts if clip.info else {}
+        return session in ("__all__", clip.session) and {
+            "All": True,
+            "Wipes": "squad_wipe" in counts,
+            "2+ knocks": counts.get("knock", 0) >= 2,
+            "Starred": self._clip_cache_key(clip.path, clip.session) in self._stars,
+        }[self.clip_filter.checkedButton().text()]
+
+    def _clip_order(self, clip: Clip) -> tuple:
+        """The smallest one is on top. Where two are equal, the newest comes first."""
+        value = {
+            "Newest": 0,
+            "Best": clip.info.score if clip.info else 0,
+            "Longest": int(self._clip_durations.get(self._clip_cache_key(clip.path, clip.session), 0)),  # as the card shows it
+        }[self.cmb_clip_sort.currentText()]
+        return -value, -clip.start, clip.path.name
 
     def _populate_clip_list(self, *, select_newest: bool = False) -> None:
-        self._thumb_epoch += 1
-        active_filter = self._active_clip_session_filter()
-        if active_filter == "__all__":
-            visible_entries = self._all_clip_entries
-        else:
-            visible_entries = [item for item in self._all_clip_entries if item[3] == active_filter]
-
-        prev_path = str(self._current_clip) if self._current_clip and not select_newest else None
+        clips = sorted(filter(self._fits_filter, self._all_clip_entries), key=self._clip_order)
+        wanted = max(clips, key=lambda clip: clip.mtime).path if select_newest and clips else self._current_clip
         self.clip_list.clear()
         self._clip_items.clear()
-
-        total_all = len(self._all_clip_entries)
-        if active_filter == "__all__":
-            self.clip_count_label.setText(f"Clips ({len(visible_entries)})")
+        for clip in clips:
+            self._add_clip_item(clip)
+        self._show_clip_count()
+        if clips:
+            self._select_clip(self._clip_items.get(str(wanted), self.clip_list.item(0)))
         else:
-            self.clip_count_label.setText(f"Clips ({len(visible_entries)} of {total_all})")
-        self.empty_panel.setVisible(len(visible_entries) == 0)
-        self.clip_list.setVisible(len(visible_entries) > 0)
+            self._show_no_clip()
 
-        to_generate: list[tuple[Path, Path, bool]] = []
-        selected_row = 0
-        for idx, (mp4, size_bytes, mtime, session_key) in enumerate(visible_entries):
-            thumb_p = self._clip_thumb_path(mp4, session_key)
-            cache_key = self._clip_cache_key(mp4, session_key)
-            duration = self._clip_durations.get(cache_key)
-            no_sound = self._clip_no_sound.get(cache_key)
-            item = QListWidgetItem(
-                _format_clip_label(mp4, duration, size_bytes=size_bytes, mtime=mtime, no_sound=bool(no_sound))
+    def _add_clip_item(self, clip: Clip) -> ClipItem:
+        item = self._clip_items[str(clip.path)] = ClipItem()
+        self._show_clip_facts(item, clip)
+        self.clip_list.addItem(item)
+        key = self._clip_cache_key(clip.path, clip.session)
+        known = item.picture and key in self._clip_durations and key in self._clip_no_sound
+        if not known and str(clip.path) not in self._failed_thumb_keys:
+            self._find_out_more(item)
+        return item
+
+    def _find_out_more(self, item: ClipItem) -> None:
+        """Length and sound. If there is no picture yet, also one from shortly after the first event."""
+        clip = item.clip
+        events = [sec for sec, _kind in self._clip_events.get(self._clip_cache_key(clip.path, clip.session), ())]
+        picture_sec = min(events) + 2 if events else self.cfg.pre_sec + 3
+        picture = self._clip_thumb_path(clip.path, clip.session)
+        self._enqueue_thumbs([(clip.path, picture, None if item.picture else picture_sec)])
+
+    def _show_clip_facts(self, item: ClipItem, clip: Clip) -> None:
+        key = self._clip_cache_key(clip.path, clip.session)
+        picture = self._clip_thumb_path(clip.path, clip.session)
+        item.set_facts(
+            clip,
+            order=self._clip_order(clip),
+            picture=str(picture) if _is_cached_thumbnail(picture) else "",
+            length_sec=self._clip_durations.get(key, 0),
+            silent=self._clip_no_sound.get(key, False),
+            starred=key in self._stars,
+        )
+
+    def _select_clip(self, item: QListWidgetItem, *, scroll: bool = True) -> None:
+        """Without playing it."""
+        self._suppress_autoplay = True
+        self.clip_list.setAutoScroll(scroll)
+        try:
+            self.clip_list.setCurrentItem(item)
+        finally:
+            self.clip_list.setAutoScroll(True)
+            self._suppress_autoplay = False
+
+    def _show_clip_count(self) -> None:
+        shown, total = self.clip_list.count(), len(self._all_clip_entries)
+        everything = self._active_clip_session_filter() == "__all__" and self.btn_all_clips.isChecked()
+        self.clip_count_label.setText(f"Clips ({total})" if everything else f"Clips ({shown} of {total})")
+        self.empty_panel.setVisible(shown == 0)
+        self._show_empty_text()
+
+    def _show_empty_text(self) -> None:
+        if self._all_clip_entries:
+            text = "No clips fit this filter."
+        elif self.cfg.auto_watch_paused:
+            text = "No clips yet.\n\nAuto-Watch is off, so clips do not appear here by themselves. You can turn it on at the top."
+        else:
+            minutes = max(1, round(self.cfg.idle_sec / 60))
+            text = (
+                f"No clips yet.\n\nThey appear here by themselves about {minutes} minute{'s' if minutes > 1 else ''} "
+                "after you close the game, if Steam records it."
             )
-            item.setData(Qt.ItemDataRole.UserRole, str(mp4))
-            has_thumb = _is_cached_thumbnail(thumb_p)
-            if has_thumb:
-                item.setIcon(QIcon(QPixmap(str(thumb_p))))
-            if (not has_thumb or duration is None or no_sound is None) and str(mp4) not in self._failed_thumb_keys:
-                to_generate.append((mp4, thumb_p, not has_thumb))
-            self.clip_list.addItem(item)
-            self._clip_items[str(mp4)] = item
-            if prev_path and str(mp4) == prev_path:
-                selected_row = idx
+        self.empty_label.setText(text)
+        self.btn_empty_go_sessions.setVisible(not self._all_clip_entries)
 
-        if visible_entries:
+    def _set_star(self, key: str, starred: bool) -> OSError | None:
+        """Returns what went wrong. Nothing has changed then."""
+        if (key in self._stars) == starred:
+            return None
+        for wait in (0.05, 0.1, 0.15, 0.0):  # another program may have the list open for a moment
+            try:
+                self._stars.set_starred(key, starred)
+                return None
+            except OSError as exc:
+                error = exc
+            time.sleep(wait)
+        logger.warning("Could not save the star of %s: %s", key, error)
+        return error
+
+    def _on_star_clicked(self, item: ClipItem) -> None:
+        error = self._set_star(self._clip_cache_key(item.clip.path, item.clip.session), not item.starred)
+        if error is not None:
+            QMessageBox.warning(self, "Star Not Saved", f"The star could not be saved:\n{error}")
+        self._show_clip_facts(item, item.clip)
+
+    def _take_out_clip(self, path: Path) -> None:
+        """Its file is in the Recycle Bin: forget all about it. If it was selected, the next clip is now, without playing."""
+        key = self._clip_cache_key(path)
+        self._all_clip_entries = [clip for clip in self._all_clip_entries if clip.path != path]
+        self._set_star(key, False)
+        self._clip_events.pop(key, None)
+        self._clip_no_sound.pop(key, None)
+        if self._clip_durations.pop(key, None) is not None:
+            self._save_clip_durations(self._thumbs_dir())
+        picture = self._clip_thumb_path(path)
+        try:
+            if not is_reparse_point(picture.parent):
+                picture.unlink(missing_ok=True)
+                picture.with_suffix(".jpg").unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not delete the picture of %s: %s", key, exc)
+        item = self._clip_items.pop(str(path), None)
+        if item is not None:
             self._suppress_autoplay = True
             try:
-                self.clip_list.setCurrentRow(selected_row)
+                self.clip_list.take_out(item)
             finally:
                 self._suppress_autoplay = False
+        session = self._active_clip_session_filter()
+        if self._rebuild_clip_session_filter() != session or not self._clip_items:
+            self._populate_clip_list()  # this session has no clips any more, or the list is empty
         else:
-            self._current_clip = None
-            self._release_player()
-            self._sync_player_view()
-            self.now_playing_label.setText("No clips found")
-        self._update_clip_actions_enabled()
-
-        if to_generate:
-            self._enqueue_thumbs(to_generate)
+            self._show_clip_count()
 
     def refresh_clips(self, *, select_newest: bool = False) -> None:
         self._flush_clip_durations()
+        self._thumb_epoch += 1
         out_dir = Path(self.cfg.output_dir)
         self._all_clip_entries = self._scan_output_clips(out_dir)
+        self._stars = StarredClips(out_dir)
+        self._clip_events = SessionCache(out_dir).clip_events | self._clip_events  # new clips get into the file later
         thumbs_dir = self._thumbs_dir()
         self._clip_durations = self._load_clip_durations(thumbs_dir / "durations.json")
         self._clip_no_sound = self._load_clip_no_sound(thumbs_dir / "no_sound.json")
+        if select_newest:
+            self.btn_all_clips.setChecked(True)
+            with QSignalBlocker(self.cmb_clip_sort):
+                self.cmb_clip_sort.setCurrentIndex(0)
         self._rebuild_clip_session_filter(reset_to_all=select_newest)
         self._populate_clip_list(select_newest=select_newest)
 
@@ -3907,16 +3999,18 @@ class MainWindow(QMainWindow):
         has_clip = self._current_clip is not None
         for w in (self.btn_play, self.seek_slider, self.btn_reveal, self.btn_external, self.btn_delete):
             w.setEnabled(has_clip)
+        self._update_player_keys()
 
-    def _enqueue_thumbs(self, pairs: list[tuple[Path, Path, bool]]) -> None:
+    def _enqueue_thumbs(self, pairs: list[tuple[Path, Path, float | None]]) -> None:
+        """(clip, picture file, second of the clip that it shows). None: the picture is there, only the length is missing."""
         added = False
         epoch = self._thumb_epoch
         with self._thumb_lock:
-            for mp4, thumb_p, need_thumbnail in pairs:
+            for mp4, thumb_p, picture_sec in pairs:
                 key = (epoch, mp4)
                 if key not in self._thumb_inflight:
                     self._thumb_inflight.add(key)
-                    self._thumb_queue.put((epoch, mp4, thumb_p, need_thumbnail))
+                    self._thumb_queue.put((epoch, mp4, thumb_p, picture_sec))
                     added = True
             if added and (self._thumb_thread is None or not self._thumb_thread.is_alive()):
                 self._thumb_thread = threading.Thread(target=self._thumb_worker_loop, daemon=True)
@@ -3926,7 +4020,7 @@ class MainWindow(QMainWindow):
         idle_ticks = 0
         while not self._quitting:
             try:
-                epoch, mp4, thumb_p, need_thumbnail = self._thumb_queue.get(timeout=0.5)
+                epoch, mp4, thumb_p, picture_sec = self._thumb_queue.get(timeout=0.5)
                 idle_ticks = 0
             except queue.Empty:
                 idle_ticks += 1
@@ -3941,13 +4035,15 @@ class MainWindow(QMainWindow):
                 if self._quitting or epoch != self._thumb_epoch or not mp4.exists():
                     continue
                 dur = probe_duration_sec(mp4)
-                result: Path | None = thumb_p if not need_thumbnail else None
-                if need_thumbnail:
-                    seek = min(15.0, max(0.5, dur * 0.35)) if dur > 0 else 15.0
-                    result = extract_thumbnail(mp4, thumb_p, seek_sec=seek)
+                result: Path | None = thumb_p
+                if picture_sec is not None:
+                    last = max(0.0, dur - 0.5) if dur > 0 else picture_sec
+                    result = extract_thumbnail(mp4, thumb_p, seek_sec=min(picture_sec, last))
                 no_sound = probe_no_sound(mp4)
                 if not self._quitting and epoch == self._thumb_epoch:
                     self._thumb_ready.emit(epoch, str(mp4), str(result) if result is not None else "", dur, no_sound)
+                if picture_sec is not None and result is not None:
+                    thumb_p.with_suffix(".jpg").unlink(missing_ok=True)  # the small one of an older version
             except Exception as exc:
                 logger.warning("Thumbnail worker error for %s: %s", mp4, exc)
             finally:
@@ -4014,7 +4110,6 @@ class MainWindow(QMainWindow):
     def _on_thumb_ready(self, epoch: int, mp4_str: str, thumb_str: str, dur: float, no_sound: bool = False) -> None:
         if self._quitting or epoch != self._thumb_epoch:
             return
-        item = self._clip_items.get(mp4_str)
         p = Path(mp4_str)
         if not p.exists():
             return
@@ -4023,53 +4118,56 @@ class MainWindow(QMainWindow):
             self._clip_durations[cache_key] = dur
             self._clip_no_sound[cache_key] = no_sound
             self._schedule_clip_durations_save(self._thumbs_dir())
-            if self._current_clip == p:
-                self._show_clip_title()
-                if self.player.source().isEmpty():
-                    self._show_known_duration()
         elif not thumb_str:
             self._failed_thumb_keys.add(mp4_str)
-        if item is not None:
-            if thumb_str and _is_cached_thumbnail(Path(thumb_str)):
-                item.setIcon(QIcon(QPixmap(thumb_str)))
-                if self._current_clip == p:
-                    self._sync_player_view()
-            item.setText(
-                _format_clip_label(
-                    p, self._clip_durations.get(cache_key), no_sound=self._clip_no_sound.get(cache_key, False)
-                )
-            )
+        item = self._clip_items.get(mp4_str)
+        if item is None:
+            return
+        self._show_clip_facts(item, item.clip)
+        self.clip_list.put_in_place(item)  # with "Longest" it has another one now
+        if self._current_clip == p:
+            self._show_clip_details()
+            if self.player.source().isEmpty():
+                self._show_known_duration()
+            self._sync_player_view()
 
     def _on_clip_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
         if current is None:
             return
         p = Path(current.data(Qt.ItemDataRole.UserRole))
         if not p.exists():
-            self._current_clip = None
-            self._release_player()
-            self._sync_player_view()
-            self._update_clip_actions_enabled()
+            self._show_no_clip()
             QTimer.singleShot(0, self.refresh_clips)
             return
-        if self._suppress_autoplay and self._current_clip == p:
-            self._sync_player_view()
-            self._update_clip_actions_enabled()
-            return
+        same = self._current_clip == p
         self._current_clip = p
-        self._show_clip_title()
-        self._release_player()  # An open clip cannot be replaced by a scan, so only open it to play it.
+        self._show_clip_details()
+        if not (self._suppress_autoplay and same):
+            self._release_player()  # An open clip cannot be replaced by a scan, so it is only opened when it is needed.
         self._sync_player_view()
         self._update_clip_actions_enabled()
         if not self._suppress_autoplay and self.isVisible() and self.tabs.currentIndex() == 0:
             self._toggle_play()
 
-    def _show_clip_title(self) -> None:
-        p = self._current_clip
-        session_key = self._clip_session_key(p)
-        title = f"{session_key} / {p.name}" if session_key else p.name
-        if self._clip_no_sound.get(self._clip_cache_key(p, session_key)):
-            title = f"NO SOUND — {title}"
-        self.now_playing_label.setText(title)
+    def _on_clip_clicked(self, _item: QListWidgetItem) -> None:
+        """For a click on the clip that was selected already. A click on another one has started it before this comes."""
+        if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            self._toggle_play()
+
+    def _show_no_clip(self) -> None:
+        self._current_clip = None
+        self._release_player()
+        self._sync_player_view()
+        self.now_playing_label.setText("No clip selected")
+        self._update_clip_actions_enabled()
+
+    def _show_clip_details(self) -> None:
+        """Title above the player, and the marks on the seek bar."""
+        item = self._clip_items[str(self._current_clip)]
+        facts = [item.clip.title, item.clip.when] + ["No sound"] * item.silent
+        self.now_playing_label.setText("  ·  ".join(facts))
+        self.now_playing_label.setToolTip(item.clip.path.name)
+        self.seek_slider.set_marks(self._clip_events.get(self._clip_cache_key(item.clip.path, item.clip.session), []))
 
     def _show_known_duration(self) -> None:
         dur = self._clip_durations.get(self._clip_cache_key(self._current_clip), 0.0) if self._current_clip else 0.0
@@ -4086,22 +4184,24 @@ class MainWindow(QMainWindow):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         elif self._current_clip is not None:
-            if self.player.source().isEmpty():
-                self._start_ms = self.seek_slider.value()
-                self.player.setSource(QUrl.fromLocalFile(str(self._current_clip)))
+            self._open_clip()
             self.player.play()
 
+    def _open_clip(self) -> None:
+        if self.player.source().isEmpty():
+            self.player.setSource(QUrl.fromLocalFile(str(self._current_clip)))
+
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
-        if status == QMediaPlayer.MediaStatus.LoadedMedia and self._start_ms:
-            self.player.setPosition(self._start_ms)
-            self._start_ms = 0
+        # Once a clip is open, it goes to the place where the handle was put before.
+        place = self.seek_slider.value()
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and not self._seeking and self.player.position() != place:
+            self.player.setPosition(place)
 
     def _sync_player_view(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
             item = self._clip_items.get(str(self._current_clip))
-            icon = item.icon() if item is not None else QIcon()
-            sizes = icon.availableSizes()
-            self.clip_poster.setPixmap(icon.pixmap(sizes[0]) if sizes else QPixmap())
+            # Not QPixmap(file): that would keep the pictures of the clips before in memory too.
+            self.clip_poster.setPixmap(QPixmap.fromImage(QImage(item.picture if item is not None else "")))
             self.player_stack.setCurrentWidget(self.clip_poster)
         else:
             self.player_stack.setCurrentWidget(self.video_widget)
@@ -4113,7 +4213,7 @@ class MainWindow(QMainWindow):
     def _on_position_changed(self, pos: int) -> None:
         if not self._seeking:
             self.seek_slider.setValue(pos)
-        self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.seek_slider.maximum())}")
+            self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _on_duration_changed(self, dur: int) -> None:
         self.seek_slider.setRange(0, dur)
@@ -4124,14 +4224,22 @@ class MainWindow(QMainWindow):
 
     def _on_seek_end(self) -> None:
         self._seeking = False
-        self.player.setPosition(self.seek_slider.value())
+        self._seek(self.seek_slider.value())
 
     def _on_seek_moved(self, val: int) -> None:
         self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.seek_slider.maximum())}")
 
-    def _on_seek_clicked(self, val: int) -> None:
-        self.player.setPosition(val)
-        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.seek_slider.maximum())}")
+    def _seek(self, ms: int) -> None:
+        """Move the video. If it was not opened yet, or has ended, it stands still there."""
+        stopped = (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+            and self.player.mediaStatus() != QMediaPlayer.MediaStatus.LoadingMedia
+        )
+        self._open_clip()
+        self.player.setPosition(ms)  # does nothing while the clip is being opened: see _on_media_status_changed
+        if stopped:
+            self.player.pause()
+        self.time_label.setText(f"{_fmt_ms(ms)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _seek_relative(self, delta_ms: int) -> None:
         dur = self.seek_slider.maximum()
@@ -4139,7 +4247,7 @@ class MainWindow(QMainWindow):
             return
         new_pos = max(0, min(dur, self.seek_slider.value() + delta_ms))
         self.seek_slider.setValue(new_pos)
-        self._on_seek_clicked(new_pos)
+        self._seek(new_pos)
 
     def _toggle_mute(self) -> None:
         self.vol_slider.setValue(self.cfg.player_volume if self.cfg.player_muted else 0)
@@ -4214,10 +4322,11 @@ class MainWindow(QMainWindow):
         except OSError:
             return
 
+        clip = self._clip_items[str(target)].clip
         reply = QMessageBox.question(
             self,
             "Delete Clip",
-            f"Move this clip to the Recycle Bin?\n\n{target.name}",
+            f"Move this clip to the Recycle Bin?\n\n{clip.title}, {clip.when}\n{target.name}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -4247,15 +4356,9 @@ class MainWindow(QMainWindow):
                 except OSError:
                     player_holds_target = False
             if self._current_clip == target or player_holds_target:
-                self.player.stop()
-                self.player.setSource(QUrl())
+                self._release_player()
                 QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-                if self._current_clip == target:
-                    self._current_clip = None
 
-            thumb_dir = self._thumbs_dir()
-            thumb = self._clip_thumb_path(target)
-            cache_key = self._clip_cache_key(target)
             parent_dir = target.parent
             try:
                 moved = not target.exists()
@@ -4271,20 +4374,7 @@ class MainWindow(QMainWindow):
                 if not moved:
                     QMessageBox.warning(self, "Delete Failed", f"Could not move {target.name} to Recycle Bin (file in use).")
                     return
-                if (
-                    not is_reparse_point(thumb_dir)
-                    and thumb.exists()
-                    and not is_reparse_point(thumb)
-                    and thumb.resolve().is_relative_to(out_root)
-                ):
-                    thumb.unlink(missing_ok=True)
-                self._clip_no_sound.pop(cache_key, None)
-                removed_dur = self._clip_durations.pop(cache_key, None)
-                if cache_key != target.name and target.name in self._clip_durations:
-                    self._clip_durations.pop(target.name, None)
-                    removed_dur = True
-                if removed_dur is not None:
-                    self._save_clip_durations(thumb_dir)
+                self._take_out_clip(target)
                 if (
                     not is_reparse_point(parent_dir)
                     and parent_dir.resolve() != out_root
@@ -4296,7 +4386,6 @@ class MainWindow(QMainWindow):
                         pass
             except OSError as exc:
                 QMessageBox.warning(self, "Delete Failed", str(exc))
-            self.refresh_clips()
         finally:
             self._deleting_clip = False
             self._update_clip_actions_enabled()
@@ -4314,6 +4403,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setObjectName("WatchToggleOff" if paused else "WatchToggleOn")
         _repolish(self.btn_pause)
         self.tray_pause_action.setText("Turn Auto-Watch ON" if paused else "Turn Auto-Watch OFF")
+        self._show_empty_text()
 
     def _open_clips_folder(self) -> None:
         raw = str(self.cfg.output_dir).strip()
@@ -5213,61 +5303,67 @@ class MainWindow(QMainWindow):
         self.btn_pause_scan.setText("Resume Scan" if paused else "Pause Scan")
 
     def _on_clip_saved(self, path_str: str, marks: list = ()) -> None:
+        key = self._clip_cache_key(Path(path_str))
+        self._clip_events[key] = marks
+        if self._clip_no_sound.pop(key, None) is not None:  # saved again, maybe with another length: look at it again
+            self._schedule_clip_durations_save(self._thumbs_dir())
         if not self._initial_ui_loaded:
             return
-        p = Path(path_str)
-        if not p.is_file() or not self._is_clip_in_output_tree(p):
-            self.refresh_clips()
-            return
-        key = str(p)
+        p = Path(self.cfg.output_dir) / key  # spelled like the paths in the list
         try:
+            if not p.is_file() or not self._is_clip_in_output_tree(p):
+                self.refresh_clips()
+                return
             st = p.stat()
         except OSError:
             self.refresh_clips()
             return
-        session_key = self._clip_session_key(p)
-        if not any(str(existing[0]) == key for existing in self._all_clip_entries):
-            self._all_clip_entries.insert(0, (p, st.st_size, st.st_mtime, session_key))
-        active_filter = self._rebuild_clip_session_filter(reset_to_all=False)
-        total_all = len(self._all_clip_entries)
-        if active_filter not in ("__all__", session_key):
-            self.clip_count_label.setText(f"Clips ({self.clip_list.count()} of {total_all})")
-            return
-        thumb_p = self._clip_thumb_path(p, session_key)
-        if key in self._clip_items:  # saved again, maybe with a new length
-            self._enqueue_thumbs([(p, thumb_p, False)])
-            return
-        cache_key = self._clip_cache_key(p, session_key)
-        duration = self._clip_durations.get(cache_key)
-        no_sound = self._clip_no_sound.get(cache_key)
-        item = QListWidgetItem(
-            _format_clip_label(p, duration, size_bytes=st.st_size, mtime=st.st_mtime, no_sound=bool(no_sound))
-        )
-        item.setData(Qt.ItemDataRole.UserRole, key)
-        has_thumb = _is_cached_thumbnail(thumb_p)
-        if has_thumb:
-            item.setIcon(QIcon(QPixmap(str(thumb_p))))
-        self.clip_list.insertItem(0, item)
-        self._clip_items[key] = item
-        total_visible = self.clip_list.count()
-        if active_filter == "__all__":
-            self.clip_count_label.setText(f"Clips ({total_visible})")
-        else:
-            self.clip_count_label.setText(f"Clips ({total_visible} of {total_all})")
-        self.empty_panel.setVisible(False)
-        self.clip_list.setVisible(True)
-        if self._current_clip is None:
-            self._suppress_autoplay = True
-            try:
-                self.clip_list.setCurrentRow(0)
-            finally:
-                self._suppress_autoplay = False
-            self._update_clip_actions_enabled()
-        if not has_thumb or duration is None or no_sound is None:
-            self._enqueue_thumbs([(p, thumb_p, not has_thumb)])
+        clip = Clip(p, st.st_size, st.st_mtime, self._clip_session_key(p))
+        self._all_clip_entries = [other for other in self._all_clip_entries if other.path != p] + [clip]
+        self._rebuild_clip_session_filter()
+        self._failed_thumb_keys.discard(str(p))
+        saved_before = self._clip_items.get(str(p))
+        self._show_new_clip(clip)
+        if saved_before is not None:
+            self._find_out_more(saved_before)
+
+    def _show_new_clip(self, clip: Clip) -> None:
+        """Put a clip that is new or has changed into its place, if it fits the filter. The selection stays."""
+        item = self._clip_items.get(str(clip.path))
+        if item is not None:
+            self._show_clip_facts(item, clip)
+        elif self._fits_filter(clip):
+            item = self._add_clip_item(clip)
+        if item is not None:
+            self.clip_list.put_in_place(item)
+        self._show_clip_count()
+        if self._current_clip is None and self._clip_items:
+            self._select_clip(self.clip_list.item(0))
+        elif self._current_clip == clip.path:
+            self._show_clip_details()
 
     def _on_copies_replaced(self, new_path: str, old_paths: list) -> None:
-        self.refresh_clips()
+        """The older clips of a fight are in the Recycle Bin already. The new clip takes over their star and the selection."""
+        new_key, *old_keys = (self._clip_cache_key(Path(path)) for path in (new_path, *old_paths))
+        if any(key in self._stars for key in old_keys):
+            if self._set_star(new_key, True) is not None:
+                clip = Clip(Path(new_path), 0, 0, "")
+                self._on_warning(
+                    "star",
+                    f"A clip was saved again and lost its star: {clip.title}, {clip.when}. You can set it again on the Clips page.",
+                )
+            for key in old_keys:
+                self._set_star(key, False)
+        if not self._initial_ui_loaded:
+            return
+        folder = Path(self.cfg.output_dir)
+        for clip in self._all_clip_entries:
+            if clip.path == folder / new_key:
+                self._show_new_clip(clip)
+        if self._current_clip in [folder / key for key in old_keys] and str(folder / new_key) in self._clip_items:
+            self._select_clip(self._clip_items[str(folder / new_key)], scroll=False)
+        for key in old_keys:
+            self._take_out_clip(folder / key)
 
     def _on_batch_finished(self, count: int, tags: list, message: str) -> None:
         self._scan_pending = False  # after Scan now there may be nothing to scan
