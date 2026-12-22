@@ -109,7 +109,7 @@ from apex_clipper.steam_config import (
     recording_gb_per_hour,
     write_game_recording_settings,
 )
-from apex_clipper.worker import WatcherWorker
+from apex_clipper.worker import WatcherWorker, _plain_duration
 
 logger = logging.getLogger("apex_clipper")
 _CHECK_ICON_PATH = asset_path("check_white.png")
@@ -1065,21 +1065,21 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     "pre_sec": (
         "Seconds Before First Knock/Kill",
         "How many seconds of gameplay to keep before the first knock or kill.",
-        "How much lead-in footage to include before your first knock, elimination, or squad wipe in a fight.\n\n"
+        "How much lead-in footage to include before your first knock, elimination, squad wipe, or assist in a fight.\n\n"
         "Default: 15 seconds.\n\n"
         "Increase this if you want to see more of how you positioned before the fight started.",
     ),
     "post_sec": (
         "Seconds After Last Event",
         "How many seconds to keep after the final knock, kill, or wipe.",
-        "How much footage to keep after the last knock, elimination, or squad wipe in a fight.\n\n"
+        "How much footage to keep after the last knock, elimination, squad wipe, or assist in a fight.\n\n"
         "Default: 8 seconds.\n\n"
         "Increase this if you want to keep reactions, looting, or banner grabs after the fight.",
     ),
     "merge_gap": (
         "Fight Merge Gap",
         "Combines back-to-back knocks/kills into one continuous clip.",
-        "If another knock, elimination, or squad wipe happens within this many seconds, Apex Clipper "
+        "If another knock, elimination, squad wipe, or assist happens within this many seconds, Apex Clipper "
         "merges them into a single clip instead of creating separate overlapping clips.\n\n"
         "Default: 25 seconds.\n\n"
         "Increase this to merge longer third-party fights into one clip.",
@@ -1167,7 +1167,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Steam Max Frame Rate",
         "Caps the recording frame rate (30 fps or 60 fps).",
         "Sets the maximum frame rate for Steam Game Recording.\n\n"
-        "Default: 60 fps. Choosing 30 fps uses less disk space and GPU encoding power.",
+        "Default: 60 fps. Choosing 30 fps uses less GPU encoding power.",
     ),
     "steam_rec_dir": (
         "Steam Recordings Folder",
@@ -1186,9 +1186,10 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "steam_codec": (
         "Recording Video Codec (H.264 / H.265)",
-        "Choose between H.265 (HEVC) for smaller files or H.264 for widest compatibility.",
-        "- H.265 / HEVC: ~35–45% smaller recordings at the same visual sharpness (requires GPU Hardware Encoding).\n"
-        "- H.264: Widest compatibility across older players and editors, slightly larger files.\n\n"
+        "Choose between H.265 (HEVC) for a sharper picture or H.264 for widest compatibility.",
+        "- H.265 / HEVC: Sharper picture at the same file size (requires GPU Hardware Encoding).\n"
+        "- H.264: Widest compatibility across older players and editors.\n\n"
+        "The disk space depends on quality, height and length, not on the codec.\n\n"
         "Apex Clipper supports both H.264 and H.265 natively.",
     ),
     "steam_audio": (
@@ -1346,11 +1347,6 @@ def _fmt_ms(ms: int) -> str:
     sec = max(0, ms // 1000)
     m, s = divmod(sec, 60)
     return f"{m:02d}:{s:02d}"
-
-
-def _fmt_long(sec: float) -> str:
-    h, m = divmod(int(sec // 60), 60)
-    return f"{h} h {m} min" if h else f"{m} min"
 
 
 def _format_session_date(sess: SteamSession) -> str:
@@ -1774,7 +1770,7 @@ class MainWindow(QMainWindow):
         self._steam_account_readable: bool = True
         self._steam_form_dirty: bool = False
         self._steam_banner_dismissed: bool = False
-        self._warnings: dict[str, str] = {}  # kind -> newest message
+        self._warnings: list[tuple[str, str]] = []  # (kind, message), newest last
         self._last_steam_file_sig: tuple[str, int, int] | None = None
         self._last_steam_gate_state: str = ""
         self._last_no_steam_poll: float = 0.0
@@ -1906,41 +1902,11 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.progress_wrap)
 
         # Optional warning banner when Steam Background Recording is OFF or Apex is disabled per-game
-        self.steam_banner = QFrame()
-        self.steam_banner.setObjectName("SteamBanner")
-        sb_lay = QHBoxLayout(self.steam_banner)
-        sb_lay.setContentsMargins(16, 7, 16, 7)
-        sb_lay.setSpacing(10)
-        self.lbl_steam_banner = QLabel("")
-        self.lbl_steam_banner.setStyleSheet("font-weight: 600; background: transparent;")
-        self.lbl_steam_banner.setWordWrap(True)
-        btn_banner_cfg = QPushButton("Configure Steam Recording...")
-        btn_banner_cfg.clicked.connect(self._open_steam_settings_section)
-        btn_banner_dismiss = QPushButton("Dismiss")
-        btn_banner_dismiss.clicked.connect(self._dismiss_steam_banner)
-        sb_lay.addWidget(self.lbl_steam_banner, 1)
-        sb_lay.addWidget(btn_banner_cfg)
-        sb_lay.addWidget(btn_banner_dismiss)
-        self.steam_banner.setVisible(False)
+        self.steam_banner, self.lbl_steam_banner = self._make_banner(self._dismiss_steam_banner)
         main_layout.addWidget(self.steam_banner)
 
         # Problems found while watching (no sound, lost footage). Stays until the player dismisses it.
-        self.notice_bar = QFrame()
-        self.notice_bar.setObjectName("SteamBanner")
-        nb_lay = QHBoxLayout(self.notice_bar)
-        nb_lay.setContentsMargins(16, 7, 16, 7)
-        nb_lay.setSpacing(10)
-        self.lbl_notice = QLabel("")
-        self.lbl_notice.setStyleSheet("font-weight: 600; background: transparent;")
-        self.lbl_notice.setWordWrap(True)
-        self.btn_notice_length = QPushButton("Recording length...")
-        self.btn_notice_length.clicked.connect(self._open_steam_settings_section)
-        self.btn_notice_dismiss = QPushButton("Dismiss")
-        self.btn_notice_dismiss.clicked.connect(self._dismiss_notice)
-        nb_lay.addWidget(self.lbl_notice, 1)
-        nb_lay.addWidget(self.btn_notice_length)
-        nb_lay.addWidget(self.btn_notice_dismiss)
-        self.notice_bar.setVisible(False)
+        self.notice_bar, self.lbl_notice = self._make_banner(self._dismiss_notice)
         main_layout.addWidget(self.notice_bar)
 
         # Tabs
@@ -2201,6 +2167,7 @@ class MainWindow(QMainWindow):
         feedback_row.setSpacing(10)
         self.session_feedback = QLabel("Click any session row to select it, then click 'Scan Selected'.")
         self.session_feedback.setStyleSheet("font-size: 12px;")
+        self.session_feedback.setWordWrap(True)
         self.btn_watch_new_clips = QPushButton("Watch New Clips →")
         self.btn_watch_new_clips.setObjectName("SuccessBtn")
         self.btn_watch_new_clips.setVisible(False)
@@ -2558,7 +2525,7 @@ class MainWindow(QMainWindow):
         self.sp_steam_minutes.valueChanged.connect(self._update_steam_cost_label)
         min_field = self._with_info(min_wrap, "steam_minutes")
         min_field.layout().insertWidget(2, self.lbl_steam_cost)
-        form.addRow(self._aligned_label("Background Length:", steam_label_w), min_field)
+        form.addRow(self._aligned_label("Recording Length:", steam_label_w), min_field)
 
         self.cb_steam_reenable_apex = QCheckBox(
             "Apex Legends is disabled in Steam's per-game settings — check to re-enable recording for Apex"
@@ -2612,7 +2579,7 @@ class MainWindow(QMainWindow):
         )
 
         self.cmb_steam_codec = QComboBox()
-        self.cmb_steam_codec.addItem("H.265 / HEVC (Smaller files — requires GPU encoding)", "h265")
+        self.cmb_steam_codec.addItem("H.265 / HEVC (Sharper picture — requires GPU encoding)", "h265")
         self.cmb_steam_codec.addItem("H.264 (Widest compatibility)", "h264")
         self.cmb_steam_codec.setMaximumWidth(400)
         sadv_form.addRow(
@@ -3122,11 +3089,11 @@ class MainWindow(QMainWindow):
                 notes.append("No sound")
                 tips.append("Steam recorded little or no sound in this session, so most of its clips are silent.")
             if sess.deleted_head_sec >= 60:
-                lost = _fmt_long(sess.deleted_head_sec)
+                lost = _plain_duration(sess.deleted_head_sec)
                 notes.append(f"first {lost} deleted")
                 tips.append(
                     f"The first {lost} was deleted by Steam because its recording limit was full. "
-                    "A longer Background Length in Settings keeps more."
+                    "A longer Recording Length in Settings keeps more."
                 )
             any_notes = any_notes or bool(notes)
             c5 = QTableWidgetItem(", ".join(notes))
@@ -4237,6 +4204,26 @@ class MainWindow(QMainWindow):
         self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
         QTimer.singleShot(0, lambda: self.settings_scroll.ensureWidgetVisible(self.steam_card))
 
+    def _make_banner(self, on_dismiss) -> tuple[QFrame, QLabel]:
+        """Return a hidden bar with a message, a button that opens the Steam settings, and Dismiss."""
+        bar = QFrame()
+        bar.setObjectName("SteamBanner")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(16, 7, 16, 7)
+        lay.setSpacing(10)
+        label = QLabel("")
+        label.setStyleSheet("font-weight: 600; background: transparent;")
+        label.setWordWrap(True)
+        btn_cfg = QPushButton("Configure Steam Recording...")
+        btn_cfg.clicked.connect(self._open_steam_settings_section)
+        btn_dismiss = QPushButton("Dismiss")
+        btn_dismiss.clicked.connect(on_dismiss)
+        lay.addWidget(label, 1)
+        lay.addWidget(btn_cfg)
+        lay.addWidget(btn_dismiss)
+        bar.setVisible(False)
+        return bar, label
+
     def _dismiss_steam_banner(self) -> None:
         self._steam_banner_dismissed = True
         self.steam_banner.setVisible(False)
@@ -4853,9 +4840,10 @@ class MainWindow(QMainWindow):
         if active_filter not in ("__all__", session_key):
             self.clip_count_label.setText(f"Clips ({self.clip_list.count()} of {total_all})")
             return
-        if key in self._clip_items:
-            return
         thumb_p = self._clip_thumb_path(p, session_key)
+        if key in self._clip_items:  # saved again, maybe with a new length
+            self._enqueue_thumbs([(p, thumb_p, False)])
+            return
         cache_key = self._clip_cache_key(p, session_key)
         duration = self._clip_durations.get(cache_key)
         no_sound = self._clip_no_sound.get(cache_key)
@@ -4921,8 +4909,12 @@ class MainWindow(QMainWindow):
             self._show_tray_message(msg)
 
     def _on_warning(self, kind: str, message: str) -> None:
-        self._warnings[kind] = message
-        self.lbl_notice.setText("\n".join(self._warnings.values()))
-        self.btn_notice_length.setVisible("lost_footage" in self._warnings)
+        if kind == "no_sound":  # only the newest of these counts, but every loss stays in the list
+            self._warnings = [w for w in self._warnings if w[0] != kind]
+        self._warnings.append((kind, message))
+        lines = [text for _, text in self._warnings]
+        if len(lines) > 3:
+            lines = [f"(+{len(lines) - 3} older)", *lines[-3:]]
+        self.lbl_notice.setText("\n".join(lines))
         self.notice_bar.setVisible(True)
         self._show_tray_message(message)

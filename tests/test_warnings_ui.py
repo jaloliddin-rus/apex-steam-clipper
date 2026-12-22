@@ -14,7 +14,7 @@ os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 import imageio_ffmpeg
 from PySide6.QtCore import QFile, Qt
 from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QSystemTrayIcon
 
 from apex_clipper import gui
 from apex_clipper.config import AppConfig
@@ -97,21 +97,23 @@ class WarningsUiTests(unittest.TestCase):
         self.assertTrue(win.isVisible())
         self.assertEqual(win.tabs.currentIndex(), 1)
         self.assertTrue(win.notice_bar.isVisible())
-        self.assertFalse(win.btn_notice_length.isVisible())
 
-        win.worker.warning_raised.emit("lost_footage", "Steam deleted 20 min.")
+        win.worker.warning_raised.emit("lost_footage", "Steam deleted 2 h.")
+        win.worker.warning_raised.emit("lost_footage", "Steam deleted 20 min.")  # must not hide the bigger loss
         win.worker.warning_raised.emit("no_sound", "Still no sound.")
-        self.assertEqual(self.toast.call_count, 3)
-        self.assertEqual(win.lbl_notice.text(), "Still no sound.\nSteam deleted 20 min.")
-        win.btn_notice_length.click()
+        self.assertEqual(self.toast.call_count, 4)
+        self.assertEqual(win.lbl_notice.text(), "Steam deleted 2 h.\nSteam deleted 20 min.\nStill no sound.")
+        win.worker.warning_raised.emit("lost_footage", "Steam deleted 1 h.")
+        self.assertEqual(win.lbl_notice.text(), "(+1 older)\nSteam deleted 20 min.\nStill no sound.\nSteam deleted 1 h.")
+        settings, dismiss = win.notice_bar.findChildren(QPushButton)
+        settings.click()
         self.assertEqual(win.tabs.currentIndex(), 2)
         self.assertTrue(win.notice_bar.isVisible())
 
-        win.btn_notice_dismiss.click()
+        dismiss.click()
         self.assertFalse(win.notice_bar.isVisible())
         win.worker.warning_raised.emit("no_sound", "No sound again.")
         self.assertEqual(win.lbl_notice.text(), "No sound again.")
-        self.assertFalse(win.btn_notice_length.isVisible())
         self.dialog.assert_not_called()
 
     def test_error_is_a_dialog_when_visible_and_a_tray_message_when_hidden(self):
@@ -211,6 +213,14 @@ class WarningsUiTests(unittest.TestCase):
         enqueue.assert_not_called()
         self.assertIn("NO SOUND", again._clip_items[str(silent)].text())
         self.assertNotIn("NO SOUND", again._clip_items[str(loud)].text())
+
+    def test_clip_that_was_replaced_is_checked_again(self):
+        clip = self.add_clip("loud", "a.mp4")
+        win = self.window()
+        self.wait_for(lambda: win._clip_no_sound and not win._thumb_inflight)
+        self.add_clip("silent", "a.mp4")
+        win._on_clip_saved(str(clip))
+        self.wait_for(lambda: "NO SOUND" in win._clip_items[str(clip)].text())
 
     # ---------- Sessions table ----------
     def test_session_notes_show_only_when_needed(self):

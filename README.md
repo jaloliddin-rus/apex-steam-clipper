@@ -22,9 +22,9 @@ https://github.com/user-attachments/assets/fc33b7e6-f4ac-4337-9b9d-0adde30d9db9
 - **0% In-Game FPS Impact:** Auto-Watch waits **3 minutes (180 seconds)** with no active Steam recordings across *all* games before scanning. If you launch Apex or any other game mid-scan, it pauses immediately and finishes later.
 - **Zero Anti-Cheat Risk:** Never touches Apex Legends (`r5apex.exe`), its memory, hooks, overlays, or your display. It only reads Steam's saved recording files from disk.
 - **Lossless MP4 Highlight Clips:** Detects your **Knocks**, **Re-Knocks**, **Eliminations**, **Squad Wipes**, and **Assists** (knocks you see while spectating a teammate are left out) and copies the matching video and audio streams directly into clean `.mp4` files with no re-encoding quality loss.
-- **Smart No-Overlap Fight Merging:** Consecutive knocks, eliminations, and wipes within **25 seconds** (or whose clip windows overlap) merge automatically into one continuous clip (default: **15s before** the first event to **8s after** the last).
+- **Smart No-Overlap Fight Merging:** Consecutive knocks, eliminations, wipes, and assists within **25 seconds** (or whose clip windows overlap) merge automatically into one continuous clip (default: **15s before** the first event to **8s after** the last).
 - **Saves As It Goes:** Finished fights are saved about every 10 minutes of footage during a scan. If you start a new game in the middle, those clips are kept and the rest is scanned later.
-- **Warnings Before It Is Too Late:** Tells you when Steam is recording Apex without sound, and when Steam deleted footage before it could be scanned.
+- **Problem Warnings:** While Auto-Watch is on, it tells you when Steam is recording Apex without sound, and when Steam deleted footage before it could be scanned.
 - **Persistent Scan Cache:** Remembers scanned sessions and chunk progress so finished recordings are never scanned twice unless you check **Force re-scan cached** or click **Clear Cache**.
 - **Opt-In Local Hardware Auto-Tuning:** Off by default. If you allow it, the app checks your GPU, CPU threads, RAM, display, and free disk space **in memory only** (never saved to files or sent anywhere) to suggest optimal decode and Steam recording defaults.
 - **Built-In HEVC / H.264 Clip Player:** Browse clip thumbnails, play both H.264 and H.265/HEVC clips natively (`Space` to play/pause, `Left`/`Right` to seek 5s, click-to-seek, remembered volume/mute), reveal in Explorer, or send to the Recycle Bin.
@@ -83,10 +83,10 @@ No Python installation is required for the standalone Windows download.
 
 6. **Set up Steam Game Recording for Apex Legends:**
    - Open **Steam → Settings → Game Recording** (or use the **Steam Game Recording** card in Apex Clipper's **Settings** tab while Steam is closed).
-   - Set Recording Mode to **Record in Background** (recommended: long enough for a whole evening, for example **480 min**, which takes about 35 GB at Medium 1080p or 80 GB at High 1440p, **60 fps**, **GPU Hardware Encoding** on, **H.265 / HEVC** for smaller files).
+   - Set Recording Mode to **Record in Background** (recommended: long enough for a whole evening, for example **480 min**, which takes about 33 GB at Medium 1080p or 80 GB at High 1440p, **60 fps**, **GPU Hardware Encoding** on, **H.265 / HEVC** for a sharper picture).
    - **Important Apex Legends audio tip:** Under **Record audio from**, choose **All system audio**. Steam's default **Game audio only** option can miss Apex Legends game sound.
    - **Why the length matters:** Steam deletes the oldest footage when the limit is full, and all your Apex sessions share that limit. Footage that Steam deleted before a scan cannot be clipped.
-   - **Missing sound:** Steam sometimes records silence although you hear the game. Apex Clipper warns you when that happens. Try unplugging and replugging your headset/audio device, or restarting Steam or Windows, then start a new recording.
+   - **Missing sound:** Steam sometimes records silence although you hear the game. Apex Clipper warns you when that happens. Try unplugging and replugging your headset/audio device, or restarting Steam, the game or Windows, then start a new recording.
 
 7. **Play Apex Legends (hands-free):**
    Leave Apex Clipper open (or enable **Start automatically with Windows** in **Settings** so it launches quietly in the Windows system tray near the clock before you play). You never have to press a hotkey or click anything — three minutes after your game closes, Auto-Watch scans your new Apex session automatically, exports your lossless highlight clips, and pops up a Windows notification when they are ready.
