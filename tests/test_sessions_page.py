@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
-from PySide6.QtCore import QFile, QPoint, Qt, QTimer
+from PySide6.QtCore import QFile, QPoint, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFontDatabase
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QMessageBox, QPushButton, QSystemTrayIcon, QWidget
@@ -533,9 +533,9 @@ class WindowCase(unittest.TestCase):
         return win
 
     def record(self, sid: str, chunks: int = 2) -> Path:
-        """A recording that Steam finished an hour ago."""
-        folder = self.rec / "video" / sid
-        folder.mkdir()
+        """A recording that Steam finished an hour ago, or a clip that was saved in Steam."""
+        folder = self.rec / ("clips" if sid.startswith("clip_") else "video") / sid
+        folder.mkdir(parents=True, exist_ok=True)
         for name in ("init-stream0.m4s", *(f"chunk-stream0-{n:05d}.m4s" for n in range(1, chunks + 1))):
             (folder / name).write_bytes(b"x")
         for path in (*folder.iterdir(), folder):
@@ -544,6 +544,11 @@ class WindowCase(unittest.TestCase):
 
     def history(self, **scanned: dict) -> None:
         (self.clips / ".clipper_state.json").write_text(json.dumps(scanned), encoding="utf-8")
+
+    def active(self, win: gui.MainWindow) -> None:
+        win.show()
+        win.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(win, 60_000))
 
     def click_tab(self, win: gui.MainWindow, index: int) -> None:
         bar = win.tabs.tabBar()
@@ -583,7 +588,7 @@ class SessionsTabTests(WindowCase):
                          ["Session", "Type", "Length", "Size", "Status", "Notes"])
         self.assertEqual(self.rows(win), [
             ["22 Dec, 02:06", "Background", "2 h 0 min", "7.8 GB", "Not scanned"],
-            ["21 Dec, 05:03", "Manual", "45 min", "1023 MB", "New footage"],
+            ["21 Dec, 05:03", "Manual", "45 min", "1023 MB", "Partly scanned"],
             ["21 Dec, 02:17", "Saved Clip", "45 s", "12 MB", "Scanned, 12 clips"],
             ["19 Dec, 23:00", "Background", "1 h 0 min", "1.0 GB", "Scanned, 1 clip"],
             ["18 Dec, 23:00", "Background", "1 h 26 min", "58 MB", "Scanned, no clips"],
@@ -609,13 +614,36 @@ class SessionsTabTests(WindowCase):
         self.assertEqual(win.session_table.rowCount(), 2)
         self.assertEqual([sess.session_id for sess in win._selected_sessions()], [self.A])
 
-        self.click_tab(win, 0)
-        for where in ("from the Clips tab", "with the tab open already"):
-            with self.subTest(where):
-                self.listing.reset_mock()
-                self.tray_action(win, "Open Sessions").trigger()
-                self.listing.assert_called_once()
-                self.assertEqual(win.tabs.currentIndex(), 1)
+        for hidden in (False, True):
+            self.click_tab(win, 0)
+            for where in ("from the Clips tab", "with the tab open already"):
+                with self.subTest(where, hidden=hidden):
+                    win.setHidden(hidden)
+                    self.listing.reset_mock()
+                    self.tray_action(win, "Open Sessions").trigger()
+                    self.listing.assert_called_once()
+                    self.assertEqual((win.isVisible(), win.tabs.currentIndex()), (True, 1))
+
+    def test_window_from_the_tray_shows_what_was_recorded_in_the_meantime(self) -> None:
+        self.record(self.A)
+        win = self.window()
+        win.show()
+        self.click_tab(win, 1)
+        win.close()
+        self.assertFalse(win.isVisible())
+        self.record(self.B)
+        self.tray_action(win, "Open Apex Clipper").trigger()
+        self.assertEqual(win.session_table.rowCount(), 2)
+
+    def test_tab_key_leaves_the_table(self) -> None:
+        self.record(self.A)
+        win = self.window()
+        self.active(win)
+        self.click_tab(win, 1)
+        for key, shift in ((Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier), (Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)):
+            win.session_table.setFocus()
+            QTest.keyClick(win.session_table, key, shift)
+            self.assertIsNot(self.app.focusWidget(), win.session_table)
 
     def test_first_opening_from_the_tray_lists_the_folder_once(self) -> None:
         self.record(self.A)
@@ -642,6 +670,12 @@ class SessionsTabTests(WindowCase):
         self.assertTrue(win.session_table.isVisible())
         self.assertFalse(win.no_sessions_label.isVisible())
         self.assertIn("Click a row", win.session_feedback.text())
+        win._session_source_dir = str(self.root / "gone")
+        win.refresh_sessions()
+        self.assertEqual(win.session_feedback.text(), "")
+        win.session_feedback.setText("Moved 1 recording to the Recycle Bin.")
+        win.refresh_sessions()
+        self.assertEqual(win.session_feedback.text(), "Moved 1 recording to the Recycle Bin.")
 
     def test_steps_are_only_shown_until_there_are_clips(self) -> None:
         self.record(self.A)
@@ -747,7 +781,28 @@ class DeleteQuestionTests(WindowCase):
         with patch.object(QFile, "moveToTrash", return_value=True) as trash:
             self.ask(win, 1, Qt.Key.Key_Y)
         trash.assert_called_once_with(str(folder))
-        self.assertEqual(win.session_feedback.text(), "Moved 1 recording to the Recycle Bin. Your clips are kept.")
+        self.assertEqual(win.session_feedback.text(), "Moved 1 recording to the Recycle Bin. The clips that Apex Clipper made are kept.")
+
+    def test_question_is_about_the_recording_as_it_is_now(self) -> None:
+        self.record(self.SIDS[0])
+        self.history(**{self.SIDS[0]: {"last_chunk_num": 2}})
+        win = self.window()
+        win.show()
+        self.record(self.SIDS[0], chunks=40)  # the table still says: 6 s, scanned
+        text = self.ask(win, 1, Qt.Key.Key_Return)
+        self.assertIn("  –  2 min, 0 MB  –  NOT SCANNED YET\n", text)
+
+    def test_question_says_which_clips_are_kept(self) -> None:
+        self.record(self.SIDS[0])
+        win = self.window()
+        win.show()
+        from_steam = "The ticked clips that you saved in Steam are not."
+        text = self.ask(win, 1, Qt.Key.Key_Return)
+        self.assertTrue(text.endswith("The clips that Apex Clipper made are kept."), text)
+        self.record("clip_1172470_20261217_220611")
+        win.refresh_sessions()
+        text = self.ask(win, 2, Qt.Key.Key_Return)
+        self.assertTrue(text.endswith(f"The clips that Apex Clipper made are kept. {from_steam}"), text)
 
     def test_recording_that_may_still_run_is_named_by_its_local_time(self) -> None:
         folder = self.record(self.SIDS[0])
@@ -779,10 +834,12 @@ class ForgetHistoryTests(WindowCase):
         text = self.forget(win, QMessageBox.StandardButton.No)
         self.assertIn("Your clips are kept", text)
         self.assertIn("count as not scanned again", text)
+        self.assertIn("If a fight is saved again, its older copy goes to the Recycle Bin", text)
         self.assertIn("Auto-Watch is on, so it scans them all again by itself", text)
         self.assertEqual(win.session_table.item(0, 4).text(), "Scanned, 3 clips")
         self.forget(win)
         self.assertEqual(win.session_table.item(0, 4).text(), "Not scanned")
+        self.assertEqual(win.session_feedback.text(), "All recordings count as not scanned now.")
         self.assertEqual(win.worker._cancelled_auto_chunks, {})
 
     def test_does_not_speak_of_auto_watch_if_it_is_off(self) -> None:
@@ -834,8 +891,62 @@ class HeaderTests(WindowCase):
             QTest.mouseClick(win.btn_scan_now, LEFT)
             QTest.mouseClick(win.btn_scan_now, LEFT)
         request.assert_called_once_with()
-        win.worker.batch_finished.emit(0, [], "No new recordings to scan.")
+        win.worker.batch_finished.emit(0, [], "No new recordings.")
         self.assertTrue(win.btn_scan_now.isEnabled())
+
+    def test_second_click_of_a_double_click_hits_nothing(self) -> None:
+        self.use_real_font()
+        self.app.setStyleSheet(gui.DARK_STYLESHEET)
+        win = self.window()
+        win.show()
+        for width in (820, 1140):
+            win.resize(width, 690)
+            self.app.processEvents()
+            place = win.btn_scan_now.mapTo(win, win.btn_scan_now.rect().center())
+            self.assertIs(win.childAt(place), win.btn_scan_now)
+            win.worker.scanning_changed.emit(True)
+            self.app.processEvents()
+            self.assertNotIsInstance(win.childAt(place), QPushButton)
+            win.worker.scanning_changed.emit(False)
+
+    def test_keys_stay_with_the_page_after_a_click_in_the_header(self) -> None:
+        (self.clips / "apex_20261221_220611_00m10s_knock.mp4").write_bytes(b"x")
+        win = self.window()
+        self.active(win)
+        win.clip_list.setFocus()
+        for button in (win.btn_scan_now, win.btn_pause, win.btn_pause):
+            QTest.mouseClick(button, LEFT)
+            self.assertIs(self.app.focusWidget(), win.clip_list)
+        win.worker.scanning_changed.emit(True)
+        for button in (win.btn_pause_scan, win.btn_stop_scan):
+            QTest.mouseClick(button, LEFT)
+            self.assertIs(self.app.focusWidget(), win.clip_list)
+        win.worker.scanning_changed.emit(False)
+
+        win.btn_scan_now.setFocus()
+        win.btn_scan_now.click()  # what Space does
+        self.assertFalse(win.btn_scan_now.isEnabled())
+        self.assertNotIsInstance(self.app.focusWidget(), QPushButton)  # else a second Space would click that one
+
+        self.click_tab(win, 1)
+        win.worker.batch_finished.emit(1, ["Knock"], "1 new clip saved.")
+        QTest.mouseClick(win.btn_watch_new_clips, LEFT)
+        self.assertIs(self.app.focusWidget(), win.clip_list)
+
+    def test_scan_closes_the_clip_that_was_watched_before(self) -> None:
+        win = self.window()
+        win.show()
+        paused = gui.QMediaPlayer.PlaybackState.PausedState
+        with (
+            patch.object(gui.QMediaPlayer, "source", return_value=QUrl.fromLocalFile("clip.mp4")),
+            patch.object(gui.QMediaPlayer, "playbackState", return_value=paused),
+            patch.object(win, "_release_player") as release,
+        ):
+            win.worker.scanning_changed.emit(True)
+            release.assert_not_called()  # the player is looking at it
+            self.click_tab(win, 1)
+            win.worker.scanning_changed.emit(True)
+            release.assert_called_once_with()
 
 
 class ScanNowInTheWindowTests(ScanCase):
@@ -875,6 +986,7 @@ class ScanNowInTheWindowTests(ScanCase):
         self.assertFalse(win.btn_scan_now.isEnabled())
         self.wait_for(lambda: self.det.seconds[-1:] == [40] and "%" in win.progress_text.toolTip())
         self.assertFalse(win.btn_scan_now.isVisible())
+        self.assertEqual(win.session_feedback.text(), "Scanning...")
         when = recording_label(SID)
         self.assertEqual(win.status_label.toolTip(), f"Scanning {when}")
         self.assertRegex(win.progress_text.toolTip(), rf"^{when}  \d+%$")

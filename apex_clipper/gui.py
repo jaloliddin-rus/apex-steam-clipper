@@ -1970,14 +1970,16 @@ class MainWindow(QMainWindow):
 
         self.btn_sound = QPushButton()
         self.btn_sound.clicked.connect(self._open_sound_dialog)
-        h_lay.addWidget(self.btn_sound)
         self.sound_dialog = SoundDialog(self)
         self.sound_dialog.btn_check.clicked.connect(self._update_steam_warning_banner)
         self.sound_dialog.btn_settings.clicked.connect(self._open_audio_source_setting)
         self._show_sound_state()
 
         self.btn_scan_now = QPushButton("Scan now")
-        self.btn_scan_now.setToolTip("Scan every recording in your recordings folder that is not scanned yet.")
+        self.btn_scan_now.setToolTip(
+            "Scan every recording in your recordings folder that is not scanned yet. "
+            "Clips that you saved in Steam are scanned in the Sessions tab."
+        )
         self.btn_scan_now.clicked.connect(self._scan_now)
 
         self.btn_pause_scan = QPushButton("Pause Scan")
@@ -2006,8 +2008,12 @@ class MainWindow(QMainWindow):
         self.btn_theme.setToolTip("Switch between light and dark appearance.")
         self.btn_theme.clicked.connect(self._toggle_theme)
 
-        for b in (self.btn_scan_now, self.btn_pause, self.btn_open_dir, self.btn_theme):
+        # Scan now comes first: when it goes away, no other button moves under the mouse.
+        buttons = (self.btn_scan_now, self.btn_sound, self.btn_pause, self.btn_open_dir, self.btn_theme)
+        for b in buttons:
             h_lay.addWidget(b)
+        for b in (*buttons, self.btn_pause_scan, self.btn_stop_scan):
+            b.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the keys from the page
 
         main_layout.addWidget(header)
 
@@ -2232,7 +2238,10 @@ class MainWindow(QMainWindow):
         btn_ref = QPushButton("Refresh")
         btn_ref.clicked.connect(self.refresh_sessions)
         self.btn_clear_cache = QPushButton("Forget scan history")
-        self.btn_clear_cache.setToolTip("All recordings count as not scanned again. Your clips are kept.")
+        self.btn_clear_cache.setToolTip(
+            "All recordings count as not scanned again. Your clips are kept. "
+            "If a fight is saved again, its older copy goes to the Recycle Bin."
+        )
         self.btn_clear_cache.clicked.connect(self._clear_cache)
 
         folder_row.addWidget(lbl_src)
@@ -2265,7 +2274,9 @@ class MainWindow(QMainWindow):
         self.btn_delete_sessions = QPushButton("Delete Selected")
         self.btn_delete_sessions.setObjectName("DangerBtn")
         self.btn_delete_sessions.setEnabled(False)
-        self.btn_delete_sessions.setToolTip("Move the ticked recordings to the Recycle Bin. Your clips are kept.")
+        self.btn_delete_sessions.setToolTip(
+            "Move the ticked recordings to the Recycle Bin. The clips that Apex Clipper made are kept."
+        )
         self.btn_delete_sessions.clicked.connect(self._delete_selected_sessions)
 
         act_row.addWidget(btn_sel_new)
@@ -2284,6 +2295,7 @@ class MainWindow(QMainWindow):
         self.session_table.verticalHeader().setVisible(False)
         self.session_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.session_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.session_table.setTabKeyNavigation(False)  # else Tab never leaves the table again
         hdr = self.session_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -3014,14 +3026,15 @@ class MainWindow(QMainWindow):
             self._open_sound_dialog()
 
     def _open_sessions_tab(self) -> None:
-        if self.tabs.currentIndex() == 1:
+        if self.tabs.currentIndex() == 1 and self.isVisible():
             self.refresh_sessions()
-        self.tabs.setCurrentIndex(1)  # changing the tab refreshes the table too
+        self.tabs.setCurrentIndex(1)  # changing the tab refreshes the table too, and so does showing the window
 
     def _open_clips_tab(self) -> None:
         self.btn_watch_new_clips.setVisible(False)
         self.refresh_clips(select_newest=True)
         self.tabs.setCurrentIndex(0)
+        self.clip_list.setFocus()  # else a button in the header would get the keys
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -3030,6 +3043,8 @@ class MainWindow(QMainWindow):
             self.refresh_clips()
             self.refresh_sessions()
             self.refresh_steam_recording_status()
+        elif self.tabs.currentIndex() == 1:
+            self.refresh_sessions()  # there may be new recordings since the window was closed
         self._sync_steam_watch_timer()
 
     def hideEvent(self, event) -> None:
@@ -3046,7 +3061,7 @@ class MainWindow(QMainWindow):
             self.player.pause()
         if index == 0:
             self.btn_watch_new_clips.setVisible(False)
-        if index == 1 and self._initial_ui_loaded:
+        if index == 1 and self.isVisible():
             self.refresh_sessions()
         if index == 2:
             self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
@@ -3062,7 +3077,7 @@ class MainWindow(QMainWindow):
 
     def _open_sessions_from_tray(self) -> None:
         self._open_sessions_tab()
-        self.restore_window()  # fills the table if this is the first time
+        self.restore_window()  # fills the table if the window was closed
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -3202,7 +3217,7 @@ class MainWindow(QMainWindow):
             if st == "cached":
                 c4 = QTableWidgetItem(f"Scanned, {_plain_count(cached.clip_count, 'clip')}")
             else:
-                c4 = QTableWidgetItem("New footage" if st == "partial" else "Not scanned")
+                c4 = QTableWidgetItem("Partly scanned" if st == "partial" else "Not scanned")
             c4.setData(Qt.ItemDataRole.UserRole, st)
 
             notes: list[str] = []
@@ -3233,10 +3248,10 @@ class MainWindow(QMainWindow):
         found = bool(self._discovered_sessions)
         self.session_table.setVisible(found)
         self.no_sessions_label.setVisible(not found)
-        if found:
-            if not self.session_feedback.text():
-                self.session_feedback.setText("Click a row to select it, then click Scan Selected.")
-        elif source.is_dir():
+        hint = "Click a row to select it, then click Scan Selected."
+        if self.session_feedback.text() in ("", hint):
+            self.session_feedback.setText(hint if found else "")
+        if source.is_dir():
             self.no_sessions_label.setText(
                 "No Apex recordings in this folder.\n\n"
                 "Steam has to record Apex in the background. You can check that in the Settings tab.\n"
@@ -3372,6 +3387,8 @@ class MainWindow(QMainWindow):
         self.worker.request_scan_sessions(picked, force_rescan=force)
 
     def _scan_now(self) -> None:
+        if self.btn_scan_now.hasFocus():
+            self.tabs.setFocus()  # else the next button would get the keys once this one is off
         self._scan_pending = True  # until the worker starts scanning or has found nothing
         self._update_scan_selected_btn()
         self.worker.request_scan_new()
@@ -3391,8 +3408,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Forget Scan History",
-            "Forget which recordings were scanned?\n\n"
-            "All recordings count as not scanned again. Your clips are kept."
+            f"Forget which recordings were scanned?\n\n{self.btn_clear_cache.toolTip()}"
             + ("\n\nAuto-Watch is on, so it scans them all again by itself." if auto_watch else ""),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
@@ -3406,7 +3422,7 @@ class MainWindow(QMainWindow):
         if auto_watch:
             self.worker.set_paused(False)  # also scans what the player had stopped before
         self.refresh_sessions()
-        self.session_feedback.setText("All recordings count as not scanned now. Your clips are kept.")
+        self.session_feedback.setText("All recordings count as not scanned now.")
 
     def _session_folder_to_delete(self, session: SteamSession) -> Path | None:
         root = Path(self._session_source_dir)
@@ -3470,6 +3486,7 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self.refresh_sessions()  # the table may be old, and the question must be right
         selected = self._selected_sessions()
         if not selected:
             return
@@ -3537,7 +3554,8 @@ class MainWindow(QMainWindow):
             f"Move {_plain_count(len(validated), 'recording')} to the Recycle Bin?\n\n"
             f"{listing}\n\n"
             f"Total size: {self._format_storage_size(total_size)}\n"
-            "Your clips are kept.",
+            "The clips that Apex Clipper made are kept."
+            + (" The ticked clips that you saved in Steam are not." if any(s.kind == "clip" for s, _, _ in validated) else ""),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -3594,7 +3612,7 @@ class MainWindow(QMainWindow):
             )
         else:
             self.session_feedback.setText(
-                f"Moved {_plain_count(moved_count, 'recording')} to the Recycle Bin. Your clips are kept."
+                f"Moved {_plain_count(moved_count, 'recording')} to the Recycle Bin. The clips that Apex Clipper made are kept."
             )
 
     # ---------- Clip Gallery & Playback ----------
@@ -4963,11 +4981,13 @@ class MainWindow(QMainWindow):
     def _on_scanning_changed(self, active: bool) -> None:
         self._is_scanning = active
         self._scan_pending = False
+        self.session_feedback.setText("Scanning..." if active else "")  # the result comes right after the end
         if active:
             self.progress_wrap.setVisible(True)
-            if (
-                not self.player.source().isEmpty()
-                and self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+            # An open clip cannot be replaced. On the other pages nothing plays, but the last clip is still open.
+            if not self.player.source().isEmpty() and (
+                self.tabs.currentIndex() != 0
+                or self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
             ):
                 self._release_player()
         self.btn_scan_now.setVisible(not active)
