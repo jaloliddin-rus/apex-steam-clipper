@@ -80,7 +80,7 @@ class DesktopScanTests(unittest.TestCase):
                     if cancel:
                         export.assert_not_called()
                         self.assertIsNone(cache.get(session.session_id))
-                        self.assertIn("cancelled", summaries[0][1])
+                        self.assertEqual(summaries[0][1], "Scan stopped, no clips saved. Start it again to finish it.")
                     else:
                         self.assertEqual(decode.call_count, workers)
                         export.assert_called_once()
@@ -166,6 +166,5 @@ class DesktopScanTests(unittest.TestCase):
                 ):
                     worker._scan_pending_background(cfg)
                 failures = 2 if all_failed else 1
-                self.assertIn(f"{failures} failed", messages[0])
-                self.assertIn(f"{2 - failures} of 2 sessions", messages[0])
-                self.assertNotIn("0 highlights found", messages[0])
+                self.assertIn(f"{failures} of 2 recordings failed", messages[0])
+                self.assertNotIn("No highlights found", messages[0])

@@ -201,7 +201,8 @@ class SaveAsItGoesTests(ScanTestCase):
         det = FakeDetector(*self.BANNERS)
         det.hook = lambda second: second == 70 and w.cancel_current_scan()
         self.manual(w, det, parse_session(self.root / "video" / SID))
-        self.assertEqual(self.batches, [(1, "Scan cancelled (1 clip(s) saved before stop).")])
+        self.assertEqual(self.batches[0][0], 1)
+        self.assertTrue(self.batches[0][1].startswith("Scan stopped, 1 clip saved."))
         self.assertEqual(self.clips(), {"00m06s_knock": 9})
         # The knock at 57 s is in chunk 20, so the fight that was still open starts again one chunk before it.
         self.assertEqual(self.entry(), (18, [(12.0, "knock")], 1))
@@ -213,7 +214,7 @@ class SaveAsItGoesTests(ScanTestCase):
         self.assertEqual(self.clips(), self.CLIPS)
         self.assertEqual(self.entry()[0], 60)
         self.assertEqual(len(self.entry()[1]), 4)
-        self.assertEqual(self.batches, [(2, "Auto-scan saved 2 new clip(s).")])
+        self.assertEqual(self.batches, [(2, "2 new clips saved.")])
 
     def test_stopping_in_a_block_without_fights_does_not_mark_it_as_scanned(self) -> None:
         w = self.worker()
@@ -338,15 +339,15 @@ class DeletedFootageTests(ScanTestCase):
         self.assertEqual(self.clips(), {"01m33s_knock": 9})
         count, msg = self.batches[0]
         self.assertEqual(count, 1)
-        self.assertIn("1 highlight(s) could not be saved", msg)
-        self.assertIn("Steam deleted 2 recording(s) before the scan was finished", msg)
+        self.assertIn("1 highlight could not be saved", msg)
+        self.assertIn("Steam deleted 2 recordings before the scan was finished", msg)
         self.assertIsNone(SessionCache(self.out).get(SID2))
         self.assertIsNone(SessionCache(self.out).get(third.session_id))
         self.assertEqual(self.errors, [])
 
         self.manual(w, det, second)
-        self.assertNotIn("0 highlights", self.batches[1][1])
-        self.assertIn("Steam deleted 1 recording(s)", self.batches[1][1])
+        self.assertNotIn("No highlights", self.batches[1][1])
+        self.assertIn("Steam deleted 1 recording", self.batches[1][1])
 
     def test_recording_deleted_during_the_auto_scan_is_a_warning_and_not_a_failure(self) -> None:
         sess = self.record()
@@ -355,14 +356,14 @@ class DeletedFootageTests(ScanTestCase):
         self.auto(w, FakeDetector())
         self.assertEqual(self.clips(), {"00m03s_knock": 9})
         self.assertEqual(self.entry()[0], 10)
-        note = "Steam deleted 1 recording(s) before the scan was finished."
-        self.assertEqual(self.batches, [(1, f"Auto-scan saved 1 new clip(s). {note}")])
+        note = "Steam deleted 1 recording before the scan was finished."
+        self.assertEqual(self.batches, [(1, f"1 new clip saved. {note}")])
         self.assertEqual((self.errors, self.states[-1][0]), ([], "watching"))
         self.assertEqual([kind for kind, _ in self.warnings], ["lost_footage"])
 
         sess = self.record(sid=SID2)
         self.manual(w, FakeDetector((9, "knock"), hook=lambda sec: sec == 40 and shutil.rmtree(sess.folder)), sess)
-        self.assertEqual(self.batches[1:], [(1, f"Scan complete — saved 1 clip(s). {note}")])
+        self.assertEqual(self.batches[1:], [(1, f"1 new clip saved. {note}")])
 
 
 class EventTimesInClipsTests(ScanTestCase):
@@ -519,7 +520,7 @@ class FailureTests(ScanTestCase):
             self.manual(w, FakeDetector((20, "knock")), *sessions)
         self.assertIsNone(SessionCache(self.out).get(SID))
         self.assertEqual(self.entry(SID2)[0], 20)
-        self.assertIn("1 of 2 session(s) failed", self.batches[0][1])
+        self.assertIn("1 of 2 recordings failed", self.batches[0][1])
         text = "Could not save clips from 1 recording: a file is in use or Windows blocked access to it."
         self.assertEqual(self.errors, [text])
         self.assertEqual(self.states[-1], ("error", text))
@@ -608,7 +609,7 @@ class FailureTests(ScanTestCase):
         ):
             with patch("apex_clipper.detector.ApexDetector", side_effect=exc):  # the scan cannot even start
                 self.worker()._scan_explicit_sessions(self.cfg, [self.record(), self.record(sid=SID2)], force_rescan=False)
-            self.assertEqual(self.batches, [(0, f"Scan finished, but 2 of 2 session(s) failed: {cause}. Saved 0 clip(s).")])
+            self.assertEqual(self.batches, [(0, f"Scan finished, no new clips saved. 2 of 2 recordings failed: {cause}.")])
 
     def test_changed_settings_or_a_restart_of_auto_watch_clear_the_failure(self) -> None:
         self.record()
@@ -641,8 +642,8 @@ class FailureTests(ScanTestCase):
             with self.assertLogs("apex_clipper", "INFO") as logs:
                 self.auto(w, FakeDetector((3, "knock"), (15, "knock"), (50, "knock"), hook=game_starts))
         self.assertEqual(self.batches, [(
-            1, "Auto-scan saved 1 clip(s) before a new recording started. The rest will be scanned later. "
-               "1 highlight(s) could not be saved because Steam had already deleted them.",
+            1, "Scan stopped because a new recording started, 1 clip saved. Auto-Watch scans the rest after the game. "
+               "1 highlight could not be saved because Steam had already deleted it.",
         )])
         self.assertEqual(self.states[-1][0], "game_active")
         self.assertEqual(self.entry()[0], 10)

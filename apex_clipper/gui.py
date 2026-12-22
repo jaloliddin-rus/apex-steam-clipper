@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -57,6 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from apex_clipper.cache import SessionCache
+from apex_clipper.clip_info import recording_label
 from apex_clipper.config import (
     AppConfig,
     apply_hardware_defaults_to_config,
@@ -110,7 +112,7 @@ from apex_clipper.steam_config import (
     recording_gb_per_hour,
     write_game_recording_settings,
 )
-from apex_clipper.worker import WatcherWorker, _plain_duration
+from apex_clipper.worker import WatcherWorker, _plain_count, _plain_duration
 
 logger = logging.getLogger("apex_clipper")
 _CHECK_ICON_PATH = asset_path("check_white.png")
@@ -1281,13 +1283,17 @@ class ElidingLabel(QLabel):
 
 
 _TAG_RE = re.compile(r"^apex_(\d{8})_(\d{6})_(?:c\d+_)?(\d+m\d+s)_(.+)$")
-_SESSION_TS_RE = re.compile(r"(?:bg|fg|clip)_\d+_(\d{8})_(\d{6})")
 _STATE_COLORS = {
     "watching": "#22c55e",
     "scanning": "#e63946",
     "game_active": "#f59e0b",
     "paused": "#64748b",
     "error": "#ef4444",
+}
+_SESSION_STATUS_COLORS = {  # SessionCache.status -> dark and light theme
+    "cached": ("#22c55e", "#15803d"),
+    "partial": ("#f59e0b", "#a16207"),
+    "new": ("#94a3b8", "#64748b"),
 }
 _BEEPS_TEXT = "\n\nThree beeps during a game mean that Steam records it without sound."
 # What the sound check found -> (kind of status, text on the button, headline, explanation)
@@ -1410,19 +1416,6 @@ def _fmt_ms(ms: int) -> str:
     sec = max(0, ms // 1000)
     m, s = divmod(sec, 60)
     return f"{m:02d}:{s:02d}"
-
-
-def _format_session_date(sess: SteamSession) -> str:
-    m = _SESSION_TS_RE.search(sess.session_id)
-    if m:
-        d, t = m.groups()
-        return f"{d[0:4]}-{d[4:6]}-{d[6:8]}  {t[0:2]}:{t[2:4]}:{t[4:6]}"
-    if sess.latest_mtime <= 0:
-        return "Unknown"
-    try:
-        return datetime.fromtimestamp(sess.latest_mtime).strftime("%Y-%m-%d  %H:%M:%S")
-    except (OSError, OverflowError, ValueError):
-        return "Unknown"
 
 
 def _format_clip_label(
@@ -1853,7 +1846,6 @@ class MainWindow(QMainWindow):
         self._all_clip_entries: list[tuple[Path, int, float, str]] = []
         self._session_source_dir: str = cfg.recordings_dir
         self._discovered_sessions: list[SteamSession] = []
-        self._last_scan_new_clips: int = 0
         self._last_checked_item_row: int | None = None
         self._info_buttons: dict[str, QToolButton] = {}
         self.step_labels: list[QLabel] = []
@@ -1955,28 +1947,40 @@ class MainWindow(QMainWindow):
         header.setObjectName("HeaderBar")
         h_lay = QHBoxLayout(header)
         h_lay.setContentsMargins(16, 10, 16, 10)
-        h_lay.setSpacing(10)
+        h_lay.setSpacing(8)
 
         self.status_dot = QLabel("●")
         self.status_dot.setStyleSheet("color: #22c55e; font-size: 14px;")
-        self.status_label = ElidingLabel("Watching for finished Apex sessions")
+        self.status_label = ElidingLabel("Waiting for your next Apex game")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setStyleSheet("font-weight: 600;")
+        self.last_result_label = ElidingLabel()  # how the last scan ended
+        self.last_result_label.setObjectName("MutedHint")
+        self.last_result_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.last_result_label.setVisible(False)
 
-        h_lay.addWidget(self.status_dot)
-        h_lay.addWidget(self.status_label, 1)
+        texts = QGridLayout()
+        texts.setHorizontalSpacing(8)
+        texts.setVerticalSpacing(0)
+        texts.setColumnStretch(1, 1)
+        texts.addWidget(self.status_dot, 0, 0)
+        texts.addWidget(self.status_label, 0, 1)
+        texts.addWidget(self.last_result_label, 1, 1)
+        h_lay.addLayout(texts, 1)
 
         self.btn_sound = QPushButton()
         self.btn_sound.clicked.connect(self._open_sound_dialog)
-        h_lay.addWidget(self.btn_sound)
         self.sound_dialog = SoundDialog(self)
         self.sound_dialog.btn_check.clicked.connect(self._update_steam_warning_banner)
         self.sound_dialog.btn_settings.clicked.connect(self._open_audio_source_setting)
         self._show_sound_state()
 
-        self.btn_go_sessions = QPushButton("Scan Sessions...")
-        self.btn_go_sessions.setObjectName("PrimaryBtn")
-        self.btn_go_sessions.clicked.connect(self._open_sessions_tab)
+        self.btn_scan_now = QPushButton("Scan now")
+        self.btn_scan_now.setToolTip(
+            "Scan every recording in your recordings folder that is not scanned yet. "
+            "Clips that you saved in Steam are scanned in the Sessions tab."
+        )
+        self.btn_scan_now.clicked.connect(self._scan_now)
 
         self.btn_pause_scan = QPushButton("Pause Scan")
         self.btn_pause_scan.setVisible(False)
@@ -1995,7 +1999,8 @@ class MainWindow(QMainWindow):
         )
         self.btn_pause.clicked.connect(self._toggle_pause)
 
-        self.btn_open_dir = QPushButton("Open Clips Folder")
+        self.btn_open_dir = QPushButton("Clips Folder")
+        self.btn_open_dir.setToolTip("Open the folder with your clips.")
         self.btn_open_dir.clicked.connect(self._open_clips_folder)
 
         self.btn_theme = QPushButton("Light" if self.cfg.theme == "dark" else "Dark")
@@ -2003,8 +2008,12 @@ class MainWindow(QMainWindow):
         self.btn_theme.setToolTip("Switch between light and dark appearance.")
         self.btn_theme.clicked.connect(self._toggle_theme)
 
-        for b in (self.btn_go_sessions, self.btn_pause, self.btn_open_dir, self.btn_theme):
+        # Scan now comes first: when it goes away, no other button moves under the mouse.
+        buttons = (self.btn_scan_now, self.btn_sound, self.btn_pause, self.btn_open_dir, self.btn_theme)
+        for b in buttons:
             h_lay.addWidget(b)
+        for b in (*buttons, self.btn_pause_scan, self.btn_stop_scan):
+            b.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the keys from the page
 
         main_layout.addWidget(header)
 
@@ -2191,10 +2200,10 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
-        # Live 4-step workflow guide bar (always visible, updates live as user progresses)
-        step_bar = QFrame()
-        step_bar.setObjectName("StepBar")
-        sb_lay = QHBoxLayout(step_bar)
+        # Live 4-step workflow guide bar for beginners (until there are clips)
+        self.step_bar = QFrame()
+        self.step_bar.setObjectName("StepBar")
+        sb_lay = QHBoxLayout(self.step_bar)
         sb_lay.setContentsMargins(12, 8, 12, 8)
         sb_lay.setSpacing(8)
         self.step_labels = []
@@ -2215,7 +2224,7 @@ class MainWindow(QMainWindow):
                 arr.setObjectName("StepArrow")
                 sb_lay.addWidget(arr)
         sb_lay.addStretch(1)
-        lay.addWidget(step_bar)
+        lay.addWidget(self.step_bar)
 
         # Folder picker bar (choosing a folder lists sessions; NEVER auto-scans)
         folder_row = QHBoxLayout()
@@ -2228,11 +2237,18 @@ class MainWindow(QMainWindow):
         btn_choose.clicked.connect(self._choose_session_folder)
         btn_ref = QPushButton("Refresh")
         btn_ref.clicked.connect(self.refresh_sessions)
+        self.btn_clear_cache = QPushButton("Forget scan history")
+        self.btn_clear_cache.setToolTip(
+            "All recordings count as not scanned again. Your clips are kept. "
+            "If a fight is saved again, its older copy goes to the Recycle Bin."
+        )
+        self.btn_clear_cache.clicked.connect(self._clear_cache)
 
         folder_row.addWidget(lbl_src)
         folder_row.addWidget(self.ed_session_dir, 1)
         folder_row.addWidget(btn_choose)
         folder_row.addWidget(btn_ref)
+        folder_row.addWidget(self.btn_clear_cache)
         lay.addLayout(folder_row)
 
         # Selection & Scan actions bar
@@ -2245,9 +2261,11 @@ class MainWindow(QMainWindow):
         btn_sel_none = QPushButton("Clear")
         btn_sel_none.clicked.connect(lambda: self._set_all_session_checks(False))
 
-        self.cb_force_rescan = QCheckBox("Force re-scan cached")
-        self.btn_clear_cache = QPushButton("Clear Cache")
-        self.btn_clear_cache.clicked.connect(self._clear_cache)
+        self.cb_force_rescan = QCheckBox("Scan again")
+        self.cb_force_rescan.setToolTip(
+            "Also scan recordings that were scanned before, for example after you changed the clip settings. "
+            "Older copies of the same fight go to the Recycle Bin. Stars are kept."
+        )
 
         self.btn_scan_selected = QPushButton("Scan Selected (0)")
         self.btn_scan_selected.setObjectName("PrimaryBtn")
@@ -2256,7 +2274,9 @@ class MainWindow(QMainWindow):
         self.btn_delete_sessions = QPushButton("Delete Selected")
         self.btn_delete_sessions.setObjectName("DangerBtn")
         self.btn_delete_sessions.setEnabled(False)
-        self.btn_delete_sessions.setToolTip("Move checked Steam session folders to the Recycle Bin.")
+        self.btn_delete_sessions.setToolTip(
+            "Move the ticked recordings to the Recycle Bin. The clips that Apex Clipper made are kept."
+        )
         self.btn_delete_sessions.clicked.connect(self._delete_selected_sessions)
 
         act_row.addWidget(btn_sel_new)
@@ -2265,17 +2285,17 @@ class MainWindow(QMainWindow):
         act_row.addSpacing(10)
         act_row.addWidget(self.cb_force_rescan)
         act_row.addStretch(1)
-        act_row.addWidget(self.btn_clear_cache)
         act_row.addWidget(self.btn_scan_selected)
         act_row.addWidget(self.btn_delete_sessions)
         lay.addLayout(act_row)
 
         # Sessions table
         self.session_table = QTableWidget(0, 6)
-        self.session_table.setHorizontalHeaderLabels(["Session", "Type", "Length", "Size", "Cache Status", "Notes"])
+        self.session_table.setHorizontalHeaderLabels(["Session", "Type", "Length", "Size", "Status", "Notes"])
         self.session_table.verticalHeader().setVisible(False)
         self.session_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.session_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.session_table.setTabKeyNavigation(False)  # else Tab never leaves the table again
         hdr = self.session_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -2287,9 +2307,14 @@ class MainWindow(QMainWindow):
         self.session_table.cellClicked.connect(self._on_session_cell_clicked)
         lay.addWidget(self.session_table, 1)
 
+        self.no_sessions_label = QLabel()  # in place of an empty table
+        self.no_sessions_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.no_sessions_label.setWordWrap(True)
+        lay.addWidget(self.no_sessions_label, 1)
+
         feedback_row = QHBoxLayout()
         feedback_row.setSpacing(10)
-        self.session_feedback = QLabel("Click any session row to select it, then click 'Scan Selected'.")
+        self.session_feedback = QLabel()
         self.session_feedback.setStyleSheet("font-size: 12px;")
         self.session_feedback.setWordWrap(True)
         self.btn_watch_new_clips = QPushButton("Watch New Clips →")
@@ -2940,7 +2965,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         act_open = QAction("Open Apex Clipper", self)
         act_open.triggered.connect(self.restore_window)
-        act_sessions = QAction("Scan Sessions...", self)
+        act_sessions = QAction("Open Sessions", self)
         act_sessions.triggered.connect(self._open_sessions_from_tray)
         act_folder = QAction("Open Clips Folder", self)
         act_folder.triggered.connect(self._open_clips_folder)
@@ -2990,18 +3015,7 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(LIGHT_STYLESHEET if self.cfg.theme == "light" else DARK_STYLESHEET)
         self.btn_theme.setText("Dark" if self.cfg.theme == "light" else "Light")
-        status_colors = {
-            "✓ Cached": "#15803d" if self.cfg.theme == "light" else "#22c55e",
-            "◐ New chunks": "#a16207" if self.cfg.theme == "light" else "#f59e0b",
-            "● Unscanned": "#64748b" if self.cfg.theme == "light" else "#94a3b8",
-        }
-        for row in range(self.session_table.rowCount()):
-            item = self.session_table.item(row, 4)
-            if item is not None:
-                for prefix, color in status_colors.items():
-                    if item.text().startswith(prefix):
-                        item.setForeground(QColor(color))
-                        break
+        self._color_session_status()
         save_config(self.cfg)
 
     def _on_tray_message_clicked(self) -> None:
@@ -3012,15 +3026,15 @@ class MainWindow(QMainWindow):
             self._open_sound_dialog()
 
     def _open_sessions_tab(self) -> None:
-        self.refresh_sessions()
-        self.tabs.setCurrentIndex(1)
+        if self.tabs.currentIndex() == 1 and self.isVisible():
+            self.refresh_sessions()
+        self.tabs.setCurrentIndex(1)  # changing the tab refreshes the table too, and so does showing the window
 
     def _open_clips_tab(self) -> None:
-        self._last_scan_new_clips = 0
         self.btn_watch_new_clips.setVisible(False)
         self.refresh_clips(select_newest=True)
         self.tabs.setCurrentIndex(0)
-        self._update_step_guide()
+        self.clip_list.setFocus()  # else a button in the header would get the keys
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -3029,6 +3043,8 @@ class MainWindow(QMainWindow):
             self.refresh_clips()
             self.refresh_sessions()
             self.refresh_steam_recording_status()
+        elif self.tabs.currentIndex() == 1:
+            self.refresh_sessions()  # there may be new recordings since the window was closed
         self._sync_steam_watch_timer()
 
     def hideEvent(self, event) -> None:
@@ -3043,10 +3059,10 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         if index != 0 and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
-        if index == 0 and self._last_scan_new_clips > 0:
-            self._last_scan_new_clips = 0
+        if index == 0:
             self.btn_watch_new_clips.setVisible(False)
-            self._update_step_guide()
+        if index == 1 and self.isVisible():
+            self.refresh_sessions()
         if index == 2:
             self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
         self._sync_steam_watch_timer()
@@ -3060,8 +3076,8 @@ class MainWindow(QMainWindow):
             self._steam_watch_timer.stop()
 
     def _open_sessions_from_tray(self) -> None:
-        self.restore_window()
         self._open_sessions_tab()
+        self.restore_window()  # fills the table if the window was closed
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -3156,12 +3172,10 @@ class MainWindow(QMainWindow):
         if chosen:
             self._session_source_dir = chosen
             self.ed_session_dir.setText(chosen)
-            self._last_scan_new_clips = 0
             self.btn_watch_new_clips.setVisible(False)
             self.refresh_sessions()
-            self.session_feedback.setText(
-                f"Loaded {len(self._discovered_sessions)} Apex session(s). Click any row to select it."
-            )
+            found = _plain_count(len(self._discovered_sessions), "Apex recording")
+            self.session_feedback.setText(f"Found {found} in this folder.")
 
     def refresh_sessions(self) -> None:
         checked_ids = {
@@ -3173,7 +3187,8 @@ class MainWindow(QMainWindow):
         }
         self.session_table.blockSignals(True)
         self.session_table.setRowCount(0)
-        self._discovered_sessions = discover_sessions_in_path(Path(self._session_source_dir))
+        source = Path(self._session_source_dir)
+        self._discovered_sessions = discover_sessions_in_path(source)
         cache = SessionCache(Path(self.cfg.output_dir))
         any_notes = False
 
@@ -3182,7 +3197,7 @@ class MainWindow(QMainWindow):
             st = cache.status(sess)
             cached = cache.get(sess.session_id)
 
-            c0 = QTableWidgetItem(f"{_format_session_date(sess)}  ({sess.session_id})")
+            c0 = QTableWidgetItem(recording_label(sess.session_id))
             c0.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
             c0.setCheckState(
                 Qt.CheckState.Checked if sess.session_id in checked_ids else Qt.CheckState.Unchecked
@@ -3196,19 +3211,14 @@ class MainWindow(QMainWindow):
             else:
                 kind_txt = "Background"
             c1 = QTableWidgetItem(kind_txt)
-            c2 = QTableWidgetItem(f"{sess.duration_sec / 60:.1f} min")
-            c3 = QTableWidgetItem(f"{sess.size_mb:.0f} MB")
+            c2 = QTableWidgetItem(_plain_duration(sess.duration_sec))
+            c3 = QTableWidgetItem(self._format_storage_size(sess.size_mb * 1024 * 1024))
 
             if st == "cached":
-                n_clips = cached.clip_count if cached else 0
-                c4 = QTableWidgetItem(f"✓ Cached ({n_clips} clip{'s' if n_clips != 1 else ''})")
-                c4.setForeground(QColor("#15803d" if self.cfg.theme == "light" else "#22c55e"))
-            elif st == "partial":
-                c4 = QTableWidgetItem("◐ New chunks")
-                c4.setForeground(QColor("#a16207" if self.cfg.theme == "light" else "#f59e0b"))
+                c4 = QTableWidgetItem(f"Scanned, {_plain_count(cached.clip_count, 'clip')}")
             else:
-                c4 = QTableWidgetItem("● Unscanned")
-                c4.setForeground(QColor("#64748b" if self.cfg.theme == "light" else "#94a3b8"))
+                c4 = QTableWidgetItem("Partly scanned" if st == "partial" else "Not scanned")
+            c4.setData(Qt.ItemDataRole.UserRole, st)
 
             notes: list[str] = []
             tips: list[str] = []
@@ -3226,16 +3236,40 @@ class MainWindow(QMainWindow):
             c5 = QTableWidgetItem(", ".join(notes))
             c5.setToolTip("\n".join(tips))
 
-            self.session_table.setItem(row, 0, c0)
-            self.session_table.setItem(row, 1, c1)
-            self.session_table.setItem(row, 2, c2)
-            self.session_table.setItem(row, 3, c3)
-            self.session_table.setItem(row, 4, c4)
-            self.session_table.setItem(row, 5, c5)
+            for col, cell in enumerate((c0, c1, c2, c3, c4, c5)):
+                if not cell.toolTip():
+                    cell.setToolTip(sess.session_id)  # Steam's folder name
+                self.session_table.setItem(row, col, cell)
 
+        self._color_session_status()
         self.session_table.setColumnHidden(5, not any_notes)
         self.session_table.blockSignals(False)
+
+        found = bool(self._discovered_sessions)
+        self.session_table.setVisible(found)
+        self.no_sessions_label.setVisible(not found)
+        hint = "Click a row to select it, then click Scan Selected."
+        if self.session_feedback.text() in ("", hint):
+            self.session_feedback.setText(hint if found else "")
+        if source.is_dir():
+            self.no_sessions_label.setText(
+                "No Apex recordings in this folder.\n\n"
+                "Steam has to record Apex in the background. You can check that in the Settings tab.\n"
+                "If your recordings are in another folder, click Choose Folder."
+            )
+        else:
+            self.no_sessions_label.setText(
+                "This folder was not found.\n\n"
+                "If it is on another drive, connect the drive and click Refresh.\n"
+                "Or click Choose Folder and pick the folder where Steam keeps its recordings."
+            )
         self._update_scan_selected_btn()
+
+    def _color_session_status(self) -> None:
+        for row in range(self.session_table.rowCount()):
+            item = self.session_table.item(row, 4)
+            dark, light = _SESSION_STATUS_COLORS[item.data(Qt.ItemDataRole.UserRole)]
+            item.setForeground(QColor(light if self.cfg.theme == "light" else dark))
 
     def _selected_sessions(self) -> list[SteamSession]:
         picked: list[SteamSession] = []
@@ -3249,6 +3283,7 @@ class MainWindow(QMainWindow):
         count = len(self._selected_sessions())
         self.btn_scan_selected.setText(f"Scan Selected ({count})")
         busy = self._scan_pending or self._is_scanning or self.worker.is_scanning()
+        self.btn_scan_now.setEnabled(not busy)
         self.btn_scan_selected.setEnabled(count > 0 and not busy)
         self.btn_delete_sessions.setEnabled(count > 0 and not busy)
         self._update_step_guide()
@@ -3280,6 +3315,7 @@ class MainWindow(QMainWindow):
     def _update_step_guide(self) -> None:
         if len(self.step_labels) != 4:
             return
+        self.step_bar.setVisible(not self._all_clip_entries)
         has_sessions = len(self._discovered_sessions) > 0
         selected_count = len(self._selected_sessions())
 
@@ -3289,14 +3325,6 @@ class MainWindow(QMainWindow):
                 ("✓ 2. Sessions Picked", "done"),
                 ("3. Scanning...", "active"),
                 ("4. Watch in Clips", "pending"),
-            ]
-        elif self._last_scan_new_clips > 0:
-            n = self._last_scan_new_clips
-            steps = [
-                ("✓ 1. Folder Ready", "done"),
-                ("✓ 2. Sessions Picked", "done"),
-                ("✓ 3. Scan Complete", "done"),
-                (f"4. Watch {n} New Clip{'s' if n != 1 else ''}", "active"),
             ]
         elif not has_sessions:
             steps = [
@@ -3351,14 +3379,19 @@ class MainWindow(QMainWindow):
         picked = self._selected_sessions()
         if not picked:
             return
-        self._last_scan_new_clips = 0
         self.btn_watch_new_clips.setVisible(False)
-        self._update_step_guide()
         force = self.cb_force_rescan.isChecked()
-        self.session_feedback.setText(f"Queued {len(picked)} session(s) for scanning...")
+        self.session_feedback.setText("Starting the scan...")
         self._scan_pending = True
         self._update_scan_selected_btn()
         self.worker.request_scan_sessions(picked, force_rescan=force)
+
+    def _scan_now(self) -> None:
+        if self.btn_scan_now.hasFocus():
+            self.tabs.setFocus()  # else the next button would get the keys once this one is off
+        self._scan_pending = True  # until the worker starts scanning or has found nothing
+        self._update_scan_selected_btn()
+        self.worker.request_scan_new()
 
     def _toggle_pause_scan(self) -> None:
         self.worker.toggle_pause_scan()
@@ -3366,23 +3399,30 @@ class MainWindow(QMainWindow):
     def _cancel_scan(self) -> None:
         self.btn_stop_scan.setEnabled(False)
         self.btn_pause_scan.setEnabled(False)
-        self.status_label.setText("Stopping scan...")
-        self.session_feedback.setText("Stopping scan...")
+        self.status_label.setText("Stopping the scan...")
+        self.session_feedback.setText("Stopping the scan...")
         self.worker.cancel_current_scan()
 
     def _clear_cache(self) -> None:
+        auto_watch = not self.worker.is_paused()
         reply = QMessageBox.question(
             self,
-            "Clear Scan Cache",
-            "Clear cached scan history? Exported MP4 clips will NOT be deleted, "
-            "but sessions will appear as Unscanned again.",
+            "Forget Scan History",
+            f"Forget which recordings were scanned?\n\n{self.btn_clear_cache.toolTip()}"
+            + ("\n\nAuto-Watch is on, so it scans them all again by itself." if auto_watch else ""),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        SessionCache(Path(self.cfg.output_dir)).clear()
+        try:
+            SessionCache(Path(self.cfg.output_dir)).clear()
+        except OSError as exc:
+            QMessageBox.warning(self, "Forget Scan History", f"The scan history could not be changed:\n{exc}")
+            return
+        if auto_watch:
+            self.worker.set_paused(False)  # also scans what the player had stopped before
         self.refresh_sessions()
-        self.session_feedback.setText("Scan cache cleared.")
+        self.session_feedback.setText("All recordings count as not scanned now.")
 
     def _session_folder_to_delete(self, session: SteamSession) -> Path | None:
         root = Path(self._session_source_dir)
@@ -3433,9 +3473,9 @@ class MainWindow(QMainWindow):
         return total_size, latest_mtime
 
     @staticmethod
-    def _format_storage_size(size_bytes: int) -> str:
+    def _format_storage_size(size_bytes: float) -> str:
         size_mb = size_bytes / (1024 * 1024)
-        return f"{size_mb / 1024:.2f} GB" if size_mb >= 1024 else f"{size_mb:.1f} MB"
+        return f"{size_mb / 1024:.1f} GB" if size_mb >= 1024 else f"{size_mb:.0f} MB"
 
     def _delete_selected_sessions(self) -> None:
         if self._scan_pending or self._is_scanning or self.worker.is_scanning():
@@ -3446,6 +3486,7 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self.refresh_sessions()  # the table may be old, and the question must be right
         selected = self._selected_sessions()
         if not selected:
             return
@@ -3457,55 +3498,66 @@ class MainWindow(QMainWindow):
         for session in selected:
             folder = self._session_folder_to_delete(session)
             if folder is None:
-                invalid_names.append(session.session_id)
+                invalid_names.append(recording_label(session.session_id))
                 continue
             try:
                 size_bytes, latest_mtime = self._session_folder_size_and_mtime(folder)
             except OSError:
-                invalid_names.append(session.session_id)
+                invalid_names.append(recording_label(session.session_id))
                 continue
             latest_mtime = max(latest_mtime, session.latest_mtime)
             if now - latest_mtime < 60.0:
-                recent_names.append(session.session_id)
+                recent_names.append(recording_label(session.session_id))
             else:
                 validated.append((session, folder, size_bytes))
 
         if recent_names:
-            names = ", ".join(recent_names[:5])
+            names = "\n".join(recent_names[:5])
             if len(recent_names) > 5:
-                names += ", ..."
+                names += "\n..."
             QMessageBox.warning(
                 self,
                 "Active Recording Detected",
-                "Deletion was blocked because these selected session(s) were modified within the last 60 seconds "
-                f"and may still be recording:\n\n{names}",
+                "Nothing was deleted. Steam wrote to these recordings in the last 60 seconds, "
+                f"so they may still be running:\n\n{names}",
             )
             return
         if invalid_names:
-            names = ", ".join(invalid_names[:5])
+            names = "\n".join(invalid_names[:5])
             if len(invalid_names) > 5:
-                names += ", ..."
+                names += "\n..."
             QMessageBox.warning(
                 self,
                 "Deletion Refused",
-                "Could not verify these selected sessions as real bg_*, fg_*, or clip_* folders "
-                f"inside the current source folder:\n\n{names}",
+                "Nothing was deleted. These are not recording folders of Steam inside the chosen folder, "
+                f"or they cannot be read:\n\n{names}",
             )
             return
 
-        total_size = sum(size for _, _, size in validated)
-        display_names = [folder.name for _, folder, _ in validated[:5]]
+        cache = SessionCache(Path(self.cfg.output_dir))
+        unscanned = {session.session_id for session, _, _ in validated if cache.status(session) != "cached"}
+        lines = [
+            f"{recording_label(session.session_id)}  –  {_plain_duration(session.duration_sec)}, "
+            + self._format_storage_size(size)
+            + ("  –  NOT SCANNED YET" if session.session_id in unscanned else "")
+            for session, _, size in validated[:5]
+        ]
         if len(validated) > 5:
-            display_names.append("...")
-        listing = "\n".join(display_names)
+            lines.append(f"and {len(validated) - 5} more")
+        if unscanned:
+            lines += ["", "Highlights from recordings that are not scanned yet will be lost."]
+        listing = "\n".join(lines)
+        total_size = sum(size for _, _, size in validated)
         reply = QMessageBox.question(
             self,
             "Delete Selected Sessions",
-            f"Move {len(validated)} session folder(s) to the Windows Recycle Bin?\n\n"
-            f"Sessions:\n{listing}\n\n"
-            f"Estimated space freed: {self._format_storage_size(total_size)}\n\n"
-            "Exported MP4 highlight clips will NOT be deleted.",
+            f"Move {_plain_count(len(validated), 'recording')} to the Recycle Bin?\n\n"
+            f"{listing}\n\n"
+            f"Total size: {self._format_storage_size(total_size)}\n"
+            "The clips that Apex Clipper made are kept."
+            + (" The ticked clips that you saved in Steam are not." if any(s.kind == "clip" for s, _, _ in validated) else ""),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
@@ -3517,50 +3569,50 @@ class MainWindow(QMainWindow):
             )
             return
 
-        cache = SessionCache(Path(self.cfg.output_dir))
         moved_count = 0
         failures: list[str] = []
         for session, folder, _size in validated:
+            label = recording_label(session.session_id)
             # Re-verify folder safety & 60s active-recording guard right before trashing (closes modal TOCTOU window)
             rechecked = self._session_folder_to_delete(session)
             if rechecked is None or rechecked != folder:
-                failures.append(f"{folder.name}: folder changed or failed safety check before deletion")
+                failures.append(f"{label}: the folder has changed since the question")
                 continue
             try:
                 _, cur_mtime = self._session_folder_size_and_mtime(folder)
             except OSError as exc:
-                failures.append(f"{folder.name}: could not re-verify folder ({exc})")
+                failures.append(f"{label}: the folder cannot be read ({exc})")
                 continue
             if time.time() - max(cur_mtime, session.latest_mtime) < 60.0:
-                failures.append(f"{folder.name}: active recording detected after confirmation; skipped")
+                failures.append(f"{label}: Steam is recording it again")
                 continue
             # Before the move: the watcher may notice the missing folder while the move is still running
             self.worker.forget_sessions([session.session_id])
             try:
                 moved = QFile.moveToTrash(str(folder))
             except OSError as exc:
-                failures.append(f"{folder.name}: could not move to Recycle Bin ({exc})")
+                failures.append(f"{label}: could not be moved to the Recycle Bin ({exc})")
                 continue
             if not moved:
-                failures.append(f"{folder.name}: could not move to Recycle Bin")
+                failures.append(f"{label}: could not be moved to the Recycle Bin")
                 continue
             moved_count += 1
             try:
                 cache.remove(session.session_id)
             except OSError as exc:
-                failures.append(f"{folder.name}: folder moved, but cache cleanup failed ({exc})")
+                failures.append(f"{label}: moved, but the scan history could not be changed ({exc})")
 
         self.refresh_sessions()
         if failures:
             QMessageBox.warning(
                 self,
                 "Some Sessions Were Not Deleted",
-                f"Moved {moved_count} of {len(validated)} session folder(s) to the Recycle Bin.\n\n"
+                f"Moved {moved_count} of {_plain_count(len(validated), 'recording')} to the Recycle Bin.\n\n"
                 + "\n".join(failures),
             )
         else:
             self.session_feedback.setText(
-                f"Moved {moved_count} session folder(s) to the Recycle Bin. Exported MP4 clips were kept."
+                f"Moved {_plain_count(moved_count, 'recording')} to the Recycle Bin. The clips that Apex Clipper made are kept."
             )
 
     # ---------- Clip Gallery & Playback ----------
@@ -4929,13 +4981,16 @@ class MainWindow(QMainWindow):
     def _on_scanning_changed(self, active: bool) -> None:
         self._is_scanning = active
         self._scan_pending = False
+        self.session_feedback.setText("Scanning..." if active else "")  # the result comes right after the end
         if active:
             self.progress_wrap.setVisible(True)
-            if (
-                not self.player.source().isEmpty()
-                and self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+            # An open clip cannot be replaced. On the other pages nothing plays, but the last clip is still open.
+            if not self.player.source().isEmpty() and (
+                self.tabs.currentIndex() != 0
+                or self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
             ):
                 self._release_player()
+        self.btn_scan_now.setVisible(not active)
         self.btn_pause_scan.setVisible(active)
         self.btn_stop_scan.setVisible(active)
         self.btn_clear_cache.setEnabled(not active)
@@ -5007,14 +5062,12 @@ class MainWindow(QMainWindow):
         self.refresh_clips()
 
     def _on_batch_finished(self, count: int, tags: list, message: str) -> None:
+        self._scan_pending = False  # after Scan now there may be nothing to scan
         self.session_feedback.setText(message)
-        if count > 0:
-            self._last_scan_new_clips = count
-            self.btn_watch_new_clips.setText(f"Watch {count} New Clip{'s' if count != 1 else ''} →")
-            self.btn_watch_new_clips.setVisible(True)
-        else:
-            self._last_scan_new_clips = 0
-            self.btn_watch_new_clips.setVisible(False)
+        self.last_result_label.setText(f"{datetime.now():%H:%M}  {message}")
+        self.last_result_label.setVisible(True)
+        self.btn_watch_new_clips.setText(f"Watch {count} New Clip{'s' if count != 1 else ''} →")
+        self.btn_watch_new_clips.setVisible(count > 0)
         if self._initial_ui_loaded:
             self.refresh_sessions()
         if count > 0:
@@ -5025,7 +5078,7 @@ class MainWindow(QMainWindow):
                 self._tray_message_opens_clips = True
                 self.tray.showMessage(
                     "Apex Clipper",
-                    f"Saved {count} new Apex highlight clip(s) ({summary}). Click to watch.",
+                    f"{_plain_count(count, 'new clip')} saved ({summary}). Click to watch.",
                     self.app_icon,
                     5000,
                 )
