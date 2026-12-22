@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import ctypes
 from ctypes import wintypes
@@ -86,6 +86,23 @@ EXPORT_CODEC_OPTIONS: tuple[tuple[int, str], ...] = (
     (EXPORT_CODEC_H264, "H.264 (Widest compatibility)"),
     (EXPORT_CODEC_H265, "H.265 / HEVC (Smaller files)"),
 )
+
+# Key in localconfig.vdf -> field of SteamGameRecordingSettings, for all settings that the player can change in the app
+_FIELD_OF_KEY: dict[str, str] = {
+    "BackgroundRecordMode": "mode",
+    "BackgroundMaxKeep": "background_minutes",
+    "VideoBitRate": "video_bitrate",
+    "VideoMaxHeight": "video_max_height",
+    "MaxFPS": "max_fps",
+    "BackgroundRecordPath": "background_record_path",
+    "Recording_Audio_Option": "audio_option",
+    "Audio_Mic": "record_mic",
+    "ForceMicMono": "force_mic_mono",
+    "AutomaticGainControl": "mic_agc",
+    "ExportCodec": "export_codec",
+    "HardwareVideoEncode": "hardware_encode",
+    "EnableVideoH265": "enable_h265",
+}
 
 MIN_BACKGROUND_MINUTES = 5
 MAX_BACKGROUND_MINUTES = 9999
@@ -186,6 +203,14 @@ class SteamGameRecordingSettings:
 
     def audio_short_label(self) -> str:
         return dict(AUDIO_OPTIONS)[self.audio_option].split(" (", 1)[0]
+
+
+def changed_recording_fields(before: SteamGameRecordingSettings, after: SteamGameRecordingSettings) -> set[str]:
+    """Names of the settings that have to be written to get from before to after."""
+    fields = {name for name in _FIELD_OF_KEY.values() if getattr(before, name) != getattr(after, name)}
+    if not before.hardware_encode and not after.hardware_encode:
+        fields.discard("enable_h265")  # H.265 needs the GPU, so without it this value says nothing
+    return fields
 
 
 # ---------- Hardware-Based Steam Recommendation ----------
@@ -849,6 +874,8 @@ def _plan_section_splices(
     desired_keys: list[tuple[str, str | None]],
 ) -> tuple[list[tuple[int, int, str]], str]:
     """Build non-overlapping splices for an existing block, or formatted block text to insert at root."""
+    if not desired_keys:
+        return [], ""
     if section_node is None or section_node.children is None:
         lines = [f'\t"{section_name}"{eol}', f"\t{{{eol}"]
         for key, val in desired_keys:
@@ -894,10 +921,12 @@ def apply_game_recording_to_vdf_text(
     text: str,
     settings: SteamGameRecordingSettings,
     *,
+    changed_fields: set[str] | None = None,
     clear_apex_disable: bool = False,
 ) -> str:
     """Surgically update only GameRecording and GameStream blocks in localconfig.vdf text.
 
+    changed_fields: the settings to write (default: all of them), see changed_recording_fields.
     Every byte outside the edited values/blocks stays identical.
     """
     eol = "\r\n" if "\r\n" in text else "\n"
@@ -906,22 +935,31 @@ def apply_game_recording_to_vdf_text(
     if root is None or root.children is None:
         raise VdfParseError("Missing UserLocalConfigStore root section in localconfig.vdf")
 
+    before = read_game_recording_from_text(text)
+    if changed_fields is None:
+        changed_fields = set(_FIELD_OF_KEY.values())
+    settings = replace(before, **{name: getattr(settings, name) for name in changed_fields})
+
     mode = settings.mode if settings.mode in (MODE_OFF, MODE_BACKGROUND, MODE_MANUAL) else MODE_OFF
     minutes = max(MIN_BACKGROUND_MINUTES, min(MAX_BACKGROUND_MINUTES, int(settings.background_minutes)))
     bitrate = settings.video_bitrate.strip() or "preset_default"
-    if bitrate not in VALID_QUALITY_KEYS and not re.fullmatch(r"[A-Za-z0-9_]{1,40}", bitrate):
+    if (
+        "video_bitrate" in changed_fields
+        and bitrate not in VALID_QUALITY_KEYS
+        and not re.fullmatch(r"[A-Za-z0-9_]{1,40}", bitrate)
+    ):
         raise VdfParseError(f"Unsupported Steam video quality preset: {bitrate!r}")
     max_height = max(0, int(settings.video_max_height))
     max_fps = int(settings.max_fps) if int(settings.max_fps) > 0 else 60
     rec_path = settings.background_record_path.strip()
-    if rec_path:
+    if rec_path and "background_record_path" in changed_fields:
         if any(ord(c) < 0x20 for c in rec_path) or '"' in rec_path:
             raise VdfParseError("Steam recordings folder path cannot contain quotes or control characters.")
         if is_unc_or_device_path(rec_path):
             raise VdfParseError("Network (UNC) or device paths are not supported for Steam recordings.")
 
     hw_encode = bool(settings.hardware_encode)
-    enable_h265 = bool(settings.enable_h265) and hw_encode
+    enable_h265 = bool(settings.enable_h265) and (hw_encode or "enable_h265" not in changed_fields)
 
     audio_opt = (
         int(settings.audio_option)
@@ -954,6 +992,8 @@ def apply_game_recording_to_vdf_text(
         ("HardwareVideoEncode", "1" if hw_encode else "0"),
         ("EnableVideoH265", "1" if enable_h265 else "0"),
     ]
+    gr_keys = [item for item in gr_keys if _FIELD_OF_KEY[item[0]] in changed_fields]
+    gs_keys = [item for item in gs_keys if _FIELD_OF_KEY[item[0]] in changed_fields]
 
     gr = _find_child(root.children, "GameRecording")
     gs = _find_child(root.children, "GameStream")
@@ -963,10 +1003,10 @@ def apply_game_recording_to_vdf_text(
 
     # Where Apex has its own value, change that one and leave the general one to the other games.
     own = _apex_own_values(gr)
-    if "video_bitrate" in own and own["video_bitrate"].value.strip():
+    if "video_bitrate" in changed_fields and "video_bitrate" in own and own["video_bitrate"].value.strip():
         splices.append((own["video_bitrate"].val_start, own["video_bitrate"].val_end, f'"{bitrate}"'))
         gr_keys = [item for item in gr_keys if item[0] != "VideoBitRate"]
-    if "minutes" in own:
+    if "background_minutes" in changed_fields and "minutes" in own:
         unit = "min" if own["minutes"].value.strip().lower().endswith("min") else ""
         splices.append((own["minutes"].val_start, own["minutes"].val_end, f'"{minutes}{unit}"'))
         gr_keys = [item for item in gr_keys if item[0] != "BackgroundMaxKeep"]
@@ -999,7 +1039,7 @@ def apply_game_recording_to_vdf_text(
     for start, end, repl in reversed(asc):
         updated = updated[:start] + repl + updated[end:]
 
-    # Round-trip data-integrity verification before returning
+    # Read it again before returning: the changed values must be as wanted, and all others as before
     verified = read_game_recording_from_text(updated)
     if (
         verified.mode != mode
@@ -1015,7 +1055,7 @@ def apply_game_recording_to_vdf_text(
         or verified.force_mic_mono != force_mic_mono
         or verified.mic_agc != mic_agc
         or verified.export_codec != export_codec
-        or (clear_apex_disable and verified.apex_per_game_disabled)
+        or verified.apex_per_game_disabled != (before.apex_per_game_disabled and not clear_apex_disable)
     ):
         raise VdfParseError("Post-edit VDF verification mismatch; aborting write to keep localconfig.vdf safe.")
 
@@ -1059,6 +1099,7 @@ def write_game_recording_settings(
     account: SteamAccount,
     settings: SteamGameRecordingSettings,
     *,
+    changed_fields: set[str] | None = None,
     clear_apex_disable: bool = False,
     backup_dir: Path | None = None,
 ) -> Path:
@@ -1087,7 +1128,9 @@ def write_game_recording_settings(
 
     before_stat = src.stat()
     raw = _read_vdf_text_checked(src, strict_utf8=True)
-    updated = apply_game_recording_to_vdf_text(raw, settings, clear_apex_disable=clear_apex_disable)
+    updated = apply_game_recording_to_vdf_text(
+        raw, settings, changed_fields=changed_fields, clear_apex_disable=clear_apex_disable
+    )
 
     # Create unique timestamped backup exclusively (never clobbers same-second backups or follows symlinks).
     # Not named localconfig: copying it over the real file would wipe everything else in there.
