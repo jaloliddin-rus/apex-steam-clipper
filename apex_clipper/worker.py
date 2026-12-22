@@ -12,6 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
 from apex_clipper.cli import scan_and_record
+from apex_clipper.clip_info import parse_clip_name, recording_label
 from apex_clipper.config import AppConfig
 from apex_clipper.detector import ClipWindow
 from apex_clipper.steam import (
@@ -26,6 +27,7 @@ from apex_clipper.steam import (
 )
 
 logger = logging.getLogger("apex_clipper")
+_NO_FOLDER = "Recordings folder not found. Choose it in Settings."
 
 
 def _failure_cause(exc: Exception) -> str:
@@ -48,14 +50,44 @@ def _failure_text(errors: list[Exception]) -> str:
     return f"Could not save clips from {what}: {_failure_cause(errors[0])}."
 
 
-def _missing_note(lost_clips: int, deleted: int) -> str:
-    note = f" {lost_clips} highlight(s) could not be saved because Steam had already deleted them." if lost_clips else ""
-    return note + (f" Steam deleted {deleted} recording(s) before the scan was finished." if deleted else "")
+def _plain_count(n: int, what: str) -> str:
+    """For example: no clips, 1 clip, 12 clips"""
+    return f"{n or 'no'} {what}{'' if n == 1 else 's'}"
 
 
 def _plain_duration(sec: float) -> str:
+    if round(sec) < 60:
+        return f"{round(sec)} s"
     hours, minutes = divmod(int(round(sec / 60)), 60)
     return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
+def _result_text(saved: int, what: str, lost: int, scanned: int, total: int, errors: list[Exception]) -> str:
+    """How a scan ended that was not stopped. what: "clip" or "new clip"."""
+    clips = _plain_count(saved, what)
+    if errors:
+        failed = f"{len(errors)} of {_plain_count(total, 'recording')} failed: {_failure_cause(errors[0])}."
+        return f"Scan finished, {clips} saved. {failed}"
+    if saved or lost:
+        return f"{clips} saved.".capitalize()
+    return f"No highlights found in {_plain_count(scanned, 'recording')}." if scanned else "Nothing was scanned."
+
+
+def _notes(lost: int, deleted: int) -> str:
+    """What else the player has to know after a scan."""
+    text = ""
+    if lost:
+        them = "it" if lost == 1 else "them"
+        text += f" {_plain_count(lost, 'highlight')} could not be saved because Steam had already deleted {them}."
+    if deleted:
+        text += f" Steam deleted {_plain_count(deleted, 'recording')} before the scan was finished."
+    return text
+
+
+def _scan_label(sess: SteamSession, number: int, total: int) -> str:
+    """For example: 22 Dec, 02:06 (1 of 3)"""
+    label = recording_label(sess.session_id)
+    return f"{label} ({number} of {total})" if total > 1 else label
 
 
 class WatcherWorker(QThread):
@@ -67,7 +99,7 @@ class WatcherWorker(QThread):
     scan_paused_changed = Signal(bool)       # True while an active scan is paused
     clip_saved = Signal(str, list)           # (exported mp4 path, what happens in it: ClipWindow.marks)
     copies_replaced = Signal(str, list)      # (new clip, older clips of the same fight that are in the Recycle Bin now)
-    batch_finished = Signal(int, list, str)  # (new_clip_count, summary_tags, human_message)
+    batch_finished = Signal(int, list, str)  # (number of saved clips, their titles, message for the player)
     error_occurred = Signal(str)
     warning_raised = Signal(str, str)        # (kind: "no_sound_now" | "no_sound" | "lost_footage", plain message)
 
@@ -97,6 +129,7 @@ class WatcherWorker(QThread):
         self._wake_event = threading.Event()
         self._requested_sessions: list[SteamSession] = []
         self._requested_force = False
+        self._requested_new = False
 
     def _emit_status(self, state_key: str, message: str) -> None:
         key = (state_key, message)
@@ -123,10 +156,7 @@ class WatcherWorker(QThread):
         self._last_idle_fp = None
         self._wake_event.set()
         if not scanning:
-            if paused:
-                self._emit_status("paused", "Watcher paused by user")
-            else:
-                self._emit_status("watching", "Watching for finished Apex sessions")
+            self._emit_idle_status()
 
     def is_paused(self) -> bool:
         with self._lock:
@@ -142,13 +172,21 @@ class WatcherWorker(QThread):
         self._scan_pause_event.clear()
         self._wake_event.set()
 
+    def request_scan_new(self) -> None:
+        """Scan all recordings in the watched folder that are not scanned completely."""
+        with self._lock:
+            self._requested_new = True
+        self._cancel_scan_event.clear()
+        self._scan_pause_event.clear()
+        self._wake_event.set()
+
     def pause_current_scan(self) -> None:
         with self._lock:
             if not self._scanning:
                 return
             self._scan_pause_event.set()
         self.scan_paused_changed.emit(True)
-        self._emit_status("paused", "Scan paused — click Resume Scan to continue")
+        self._emit_status("paused", "Scan paused. Click Resume Scan to go on.")
 
     def resume_current_scan(self) -> None:
         with self._lock:
@@ -198,26 +236,31 @@ class WatcherWorker(QThread):
         """The player deleted these recordings on purpose, so never report them as lost footage."""
         self._forgotten.update(session_ids)
 
-    def _snapshot(self) -> tuple[AppConfig, bool, list[SteamSession], bool]:
+    def _snapshot(self) -> tuple[AppConfig, bool, list[SteamSession], bool, bool]:
         with self._lock:
             cfg = self._cfg
             paused = self._paused
             req = self._requested_sessions
             force = self._requested_force
+            scan_new = self._requested_new
             self._requested_sessions = []
             self._requested_force = False
-            return cfg, paused, req, force
+            self._requested_new = False
+            return cfg, paused, req, force, scan_new
 
     def run(self) -> None:
-        self._emit_status("watching", "Watching for finished Apex sessions")
+        self._emit_idle_status()
         while not self._stop_event.is_set():
-            cfg, paused, req_sessions, force = self._snapshot()
+            cfg, paused, req_sessions, force, scan_new = self._snapshot()
             try:
                 if req_sessions:
                     self._scan_explicit_sessions(cfg, req_sessions, force_rescan=force)
                     self._last_idle_fp = None
+                elif scan_new:
+                    self._scan_new_recordings(cfg)
+                    self._last_idle_fp = None
                 elif paused:
-                    self._emit_status("paused", "Watcher paused by user")
+                    self._emit_idle_status()
                     # Sleep with zero CPU wakeups while paused until user unpauses, requests scan, or stops
                     self._wake_event.wait()
                     self._wake_event.clear()
@@ -323,29 +366,30 @@ class WatcherWorker(QThread):
         *,
         force: bool,
         label: str,
-        status_txt: str,
         scan_stop: threading.Event,
         should_abort,
-        saved_tags: list[str],
+        saved_titles: list[str],
         lost_clips: list[ClipWindow],
     ) -> list | None:
         """Scan one session. None means interrupted; the fights finished before that stay saved and recorded."""
+        status_txt = f"Scanning {label}"
 
-        def on_prog(cur: float, tot: float, hits: int) -> None:
+        def on_prog(cur: float, tot: float, _hits: int) -> None:
             pct = min(100, int(round(100.0 * cur / max(1.0, tot))))
-            self.progress_changed.emit(pct, f"{label}: {pct}% ({hits} hits)")
+            self.progress_changed.emit(pct, f"{label}  {pct}%")
 
         def on_clip(win: ClipWindow, path: Path) -> None:
-            saved_tags.append(win.summary_tag())
+            info = parse_clip_name(path.name)
+            saved_titles.append(info.title if info else win.summary_tag())
             self.clip_saved.emit(str(path), win.marks)
 
         with self._lock:
             self._active_scan_status = status_txt
             self._active_stop_event = scan_stop
         self._emit_status("scanning", status_txt)
-        self.progress_changed.emit(0, f"{label}: starting...")
+        self.progress_changed.emit(0, f"{label}  starting...")
         self._warn_deleted_start(sess, cache.last_chunk(sess.session_id))
-        saved_before = len(saved_tags)
+        saved_before = len(saved_titles)
         res = scan_and_record(
             sess,
             cache,
@@ -368,7 +412,7 @@ class WatcherWorker(QThread):
             on_clip_saved=on_clip,
             on_clip_lost=lost_clips.append,
         )
-        if sess.no_sound and len(saved_tags) > saved_before:
+        if sess.no_sound and len(saved_titles) > saved_before:
             self._warn(
                 "no_sound",
                 sess.session_id,
@@ -379,6 +423,20 @@ class WatcherWorker(QThread):
             with self._lock:
                 self._failed_auto_chunks.pop(sess.session_id, None)
         return res
+
+    def _unscanned(self, cfg: AppConfig, cache: SessionCache) -> list[SteamSession]:
+        """All recordings in the watched folder that are not scanned completely."""
+        found = discover_sessions(Path(cfg.recordings_dir), app_id=APEX_APP_ID)
+        return [sess for sess in found if cache.status(sess) != "cached"]
+
+    def _stopped_text(self, cfg: AppConfig, cache: SessionCache, saved: int) -> str:
+        """The player stopped a scan, so Auto-Watch must not start it again."""
+        left = self._unscanned(cfg, cache)
+        self._skip_stopped(left)
+        text = f"Scan stopped, {_plain_count(saved, 'clip')} saved."
+        if left and not self.is_paused():
+            text += " Auto-Watch leaves the rest alone for now. Click Scan now to scan it."
+        return text
 
     def _skip_stopped(self, sessions: list[SteamSession]) -> None:
         """The player stopped these scans, so leave the recordings alone until they get new footage."""
@@ -395,6 +453,14 @@ class WatcherWorker(QThread):
         elif scanned and not self._failed_auto_chunks:
             self._failure_msg = ""
 
+    def _scan_new_recordings(self, cfg: AppConfig) -> None:
+        sessions = self._unscanned(cfg, SessionCache(Path(cfg.output_dir)))
+        if sessions:
+            self._scan_explicit_sessions(cfg, sessions, force_rescan=False)
+        else:
+            found = Path(cfg.recordings_dir).is_dir()
+            self.batch_finished.emit(0, [], "No new recordings to scan." if found else _NO_FOLDER)
+
     def _scan_explicit_sessions(
         self,
         cfg: AppConfig,
@@ -403,30 +469,54 @@ class WatcherWorker(QThread):
         force_rescan: bool,
     ) -> None:
         cache = SessionCache(Path(cfg.output_dir))
+        recordings_dir = Path(cfg.recordings_dir)
         self._cancel_scan_event.clear()
         self._scan_pause_event.clear()
         with self._lock:
             self._scanning = True
             self._active_scan_status = ""
+            for sess in sessions:  # stopped before, but wanted now
+                self._cancelled_auto_chunks.pop(sess.session_id, None)
         self.scanning_changed.emit(True)
 
-        saved_tags: list[str] = []
+        saved_titles: list[str] = []
         skipped_cached = 0
         scanned_count = 0
         deleted_count = 0
         lost_clips: list[ClipWindow] = []
         open_fight = False
-        cancelled = False
+        rest: list[SteamSession] = []  # not finished when the scan was stopped
         errors: list[Exception] = []
         detector = None
+        scan_stop = threading.Event()
+        last_write = latest_any_recording_mtime(recordings_dir)
+        # A recording that runs already does not stop the scan: the player wants it that way.
+        watch_for_game = time.time() - last_write >= 15.0
+        next_look = time.monotonic() + 5.0
+        writes = 0
+
+        def should_abort() -> bool:
+            nonlocal last_write, next_look, writes
+            if self._stop_event.is_set() or self._cancel_scan_event.is_set():
+                return True
+            if watch_for_game and time.monotonic() >= next_look:
+                next_look = time.monotonic() + 5.0
+                newest = latest_any_recording_mtime(recordings_dir)
+                if newest > last_write:
+                    last_write = newest
+                    writes += 1
+                    if writes == 2:  # not at once: Steam may write once more after a game has ended
+                        scan_stop.set()
+                        terminate_active_ffmpeg()
+            return writes >= 2
 
         try:
             from apex_clipper.detector import ApexDetector
 
             detector = ApexDetector(allow_hardware_probe=cfg.allow_hardware_detection)
             for idx, orig_sess in enumerate(sessions, start=1):
-                if self._stop_event.is_set() or self._cancel_scan_event.is_set():
-                    cancelled = True
+                if should_abort():
+                    rest = sessions[idx - 1 :]
                     break
 
                 sess = parse_session(orig_sess.folder, orig_sess.session_id)
@@ -444,11 +534,10 @@ class WatcherWorker(QThread):
                         detector,
                         sess,
                         force=force_rescan,
-                        label=f"[{idx}/{len(sessions)}] {sess.session_id}",
-                        status_txt=f"Scanning {sess.session_id} ({idx}/{len(sessions)})...",
-                        scan_stop=threading.Event(),
-                        should_abort=lambda: self._stop_event.is_set() or self._cancel_scan_event.is_set(),
-                        saved_tags=saved_tags,
+                        label=_scan_label(sess, idx, len(sessions)),
+                        scan_stop=scan_stop,
+                        should_abort=should_abort,
+                        saved_titles=saved_titles,
                         lost_clips=lost_clips,
                     )
                 except SessionDeletedError:
@@ -459,10 +548,12 @@ class WatcherWorker(QThread):
                     errors.append(exc)
                     continue
                 if res is None:
-                    cancelled = True
+                    rest = sessions[idx - 1 :]
                     logger.info(
                         "Scan interrupted (%s): %s is scanned through chunk %d",
-                        "app closing" if self._stop_event.is_set() else "stopped by the player",
+                        "app closing" if self._stop_event.is_set()
+                        else "stopped by the player" if self._cancel_scan_event.is_set()
+                        else "new recording",
                         sess.session_id,
                         cache.last_chunk(sess.session_id),
                     )
@@ -473,6 +564,7 @@ class WatcherWorker(QThread):
             logger.exception("Explicit session scan failed")
             errors += [exc] * (len(sessions) - scanned_count - skipped_cached - deleted_count - len(errors))  # all others
         finally:
+            stopped = self._cancel_scan_event.is_set()
             with self._lock:
                 self._scanning = False
                 self._active_scan_status = ""
@@ -484,27 +576,28 @@ class WatcherWorker(QThread):
             self.progress_changed.emit(-1, "")
             self.scanning_changed.emit(False)
 
+        if self._stop_event.is_set():
+            return
         self._set_failure(errors, scanned=scanned_count)
-        if cancelled:
-            msg = f"Scan cancelled ({len(saved_tags)} clip(s) saved before stop)."
-        elif errors:
-            msg = (
-                f"Scan finished, but {len(errors)} of {len(sessions)} session(s) failed: {_failure_cause(errors[0])}. "
-                f"Saved {len(saved_tags)} clip(s)."
+        saved = len(saved_titles)
+        if stopped:
+            msg = self._stopped_text(cfg, cache, saved)
+        elif rest:  # a new recording started
+            not_done = {sess.session_id for sess in rest if force_rescan or cache.status(sess) != "cached"}
+            goes_on = not self.is_paused() and not_done <= {sess.session_id for sess in self._unscanned(cfg, cache)}
+            msg = f"Scan stopped because a new recording started, {_plain_count(saved, 'clip')} saved. " + (
+                "Auto-Watch scans the rest after the game." if goes_on else "Start the scan again after the game."
             )
-        elif saved_tags or lost_clips:
-            msg = f"Scan complete — saved {len(saved_tags)} clip(s)."
-        elif scanned_count == 0 and skipped_cached > 0:
-            msg = f"Skipped {skipped_cached} already-cached session(s). Check 'Force re-scan cached' to scan again."
-        elif scanned_count == 0:
-            msg = "Nothing was scanned."
+        elif skipped_cached and not (scanned_count or errors):
+            msg = "Everything you picked is scanned already. Tick Scan again to scan it once more."
         else:
-            msg = f"Scan complete — 0 highlights found across {scanned_count} session(s)."
+            what = "clip" if force_rescan else "new clip"
+            msg = _result_text(saved, what, len(lost_clips), scanned_count, len(sessions), errors)
         if open_fight:
             msg += " The last fight may still be going on, so the next scan will save it."
-        msg += _missing_note(len(lost_clips), deleted_count)
+        msg += _notes(len(lost_clips), deleted_count)
 
-        self.batch_finished.emit(len(saved_tags), saved_tags, msg)
+        self.batch_finished.emit(saved, saved_titles, msg)
         self._emit_idle_status()
 
     def _waiting_for_recording_idle(self, recordings_dir: Path, idle_sec: float) -> bool:
@@ -513,17 +606,17 @@ class WatcherWorker(QThread):
             return False
         self._last_idle_fp = None
         if elapsed < 15.0:
-            self._emit_status("game_active", "Game recording active — watcher waiting")
+            self._emit_status("game_active", "A game is being recorded. New clips come after it.")
         else:
             remaining = max(1, int(round(idle_sec - elapsed)))
-            self._emit_status("game_active", f"Waiting for idle cooldown ({remaining}s left)")
+            self._emit_status("game_active", f"Looking for new clips in {remaining} s")
         return True
 
     def _scan_pending_background(self, cfg: AppConfig) -> None:
         recordings_dir = Path(cfg.recordings_dir)
         if not recordings_dir.is_dir():
             self._last_idle_fp = None
-            self._emit_status("game_active", "Recordings folder not found — set it in Settings")
+            self._emit_status("game_active", _NO_FOLDER)
             return
         output_dir = Path(cfg.output_dir)
         self._watch_recordings(recordings_dir, output_dir)
@@ -575,7 +668,7 @@ class WatcherWorker(QThread):
             self._scanning = True
             self._active_scan_status = ""
         self.scanning_changed.emit(True)
-        saved_tags: list[str] = []
+        saved_titles: list[str] = []
         lost_clips: list[ClipWindow] = []
         abort_reason = ""
         errors: list[Exception] = []
@@ -588,13 +681,11 @@ class WatcherWorker(QThread):
             from apex_clipper.detector import ApexDetector
 
             detector = ApexDetector(allow_hardware_probe=cfg.allow_hardware_detection)
-            for idx, sess in enumerate(pending):
+            for idx, sess in enumerate(pending, start=1):
                 if self._stop_event.is_set():
                     abort_reason = "stop"
                     break
                 if self._cancel_scan_event.is_set():
-                    abort_reason = "cancel"
-                    self._skip_stopped(pending[idx:])
                     break
 
                 reason_holder = {"kind": ""}
@@ -628,11 +719,10 @@ class WatcherWorker(QThread):
                         detector,
                         sess,
                         force=False,
-                        label=f"Auto-scanning {sess.session_id}",
-                        status_txt=f"Auto-scanning {sess.session_id}...",
+                        label=_scan_label(sess, idx, len(pending)),
                         scan_stop=scan_stop,
                         should_abort=should_abort,
-                        saved_tags=saved_tags,
+                        saved_titles=saved_titles,
                         lost_clips=lost_clips,
                     )
                 except SessionDeletedError:
@@ -660,8 +750,6 @@ class WatcherWorker(QThread):
                         else "paused" if self.is_paused()
                         else "game_active"
                     )
-                    if abort_reason == "cancel":
-                        self._skip_stopped(pending[idx:])
                     logger.info(
                         "Scan interrupted (%s): %s is scanned through chunk %d",
                         abort_reason,
@@ -672,6 +760,8 @@ class WatcherWorker(QThread):
 
                 scanned_count += 1
         finally:
+            if self._cancel_scan_event.is_set() and not self._stop_event.is_set():
+                abort_reason = "cancel"
             self._last_idle_fp = None
             with self._lock:
                 self._scanning = False
@@ -685,54 +775,37 @@ class WatcherWorker(QThread):
             self.scanning_changed.emit(False)
 
         self._set_failure(errors, scanned=scanned_count, notify=new_failure)
-        note = _missing_note(len(lost_clips), deleted_count)
-        if not abort_reason:
-            if errors:
-                msg = (
-                    f"Auto-scan finished {scanned_count} of {len(pending)} sessions. "
-                    f"{len(errors)} failed. Saved {len(saved_tags)} clip(s)."
-                )
-            elif saved_tags or lost_clips:
-                msg = f"Auto-scan saved {len(saved_tags)} new clip(s)."
-            elif scanned_count == 0:
-                msg = "Nothing was scanned."
-            else:
-                msg = "Auto-scan finished — 0 highlights found."
-            self.batch_finished.emit(len(saved_tags), saved_tags, msg + note)
-            self._emit_idle_status()
-        elif abort_reason == "cancel":
-            self.batch_finished.emit(
-                len(saved_tags),
-                saved_tags,
-                f"Auto-scan stopped by user ({len(saved_tags)} clip(s) saved).{note}",
-            )
-            self._emit_idle_status()
+        if abort_reason == "stop":
+            return
+        saved = len(saved_titles)
+        notes = _notes(len(lost_clips), deleted_count)
+        if abort_reason == "cancel":
+            msg = self._stopped_text(cfg, cache, saved)
         elif abort_reason == "paused":
-            self.batch_finished.emit(
-                len(saved_tags),
-                saved_tags,
-                f"Auto-Watch paused ({len(saved_tags)} clip(s) saved).{note}",
-            )
-            self._emit_idle_status()
+            msg = f"Scan stopped because Auto-Watch was turned off, {_plain_count(saved, 'clip')} saved."
         elif abort_reason == "game_active":
-            if saved_tags or note:
-                self.batch_finished.emit(
-                    len(saved_tags),
-                    saved_tags,
-                    f"Auto-scan saved {len(saved_tags)} clip(s) before a new recording started. "
-                    f"The rest will be scanned later.{note}",
-                )
-            self._emit_status("game_active", "Auto-scan paused — new game recording detected")
+            msg = (
+                f"Scan stopped because a new recording started, {_plain_count(saved, 'clip')} saved. "
+                "Auto-Watch scans the rest after the game."
+            )
+        else:
+            msg = _result_text(saved, "new clip", len(lost_clips), scanned_count, len(pending), errors)
+        if abort_reason != "game_active" or saved or notes:
+            self.batch_finished.emit(saved, saved_titles, msg + notes)
+        if abort_reason == "game_active":
+            self._emit_status("game_active", "A new recording started. The scan goes on after it.")
+        else:
+            self._emit_idle_status()
 
     def _emit_idle_status(self) -> None:
         with self._lock:
             rec_dir = Path(self._cfg.recordings_dir)
             paused = self._paused
         if paused:
-            self._emit_status("paused", "Watcher paused by user")
+            self._emit_status("paused", "Auto-Watch is off")
         elif not rec_dir.is_dir():
-            self._emit_status("game_active", "Recordings folder not found — set it in Settings")
+            self._emit_status("game_active", _NO_FOLDER)
         elif self._failure_msg:
             self._emit_status("error", self._failure_msg)
         else:
-            self._emit_status("watching", "Watching for finished Apex sessions")
+            self._emit_status("watching", "Waiting for your next Apex game")

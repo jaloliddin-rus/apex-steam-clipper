@@ -142,7 +142,7 @@ class FullScanTests(unittest.TestCase):
         self.record(1, 14)
         self.watcher()._scan_pending_background(self.cfg)
         self.assertEqual(self.saved, [FIGHT_CLIP, ASSIST_CLIP])
-        self.assertEqual(self.messages, ["Auto-scan saved 2 new clip(s)."])
+        self.assertEqual(self.messages, ["2 new clips saved."])
         events = [(8.0, "knock"), (12.0, "elimination"), (22.0, "assist")]
         self.assertEqual(self.scan_record(), (14, events, [FIGHT_CLIP, ASSIST_CLIP]))
         self.assert_covers(FIGHT_CLIP, 3, 15)
@@ -155,7 +155,7 @@ class FullScanTests(unittest.TestCase):
 
         self.record(15, CHUNKS)
         self.watcher()._scan_pending_background(self.cfg)
-        self.assertEqual((self.saved, self.messages), ([WIPE_CLIP], ["Auto-scan saved 1 new clip(s)."]))
+        self.assertEqual((self.saved, self.messages), ([WIPE_CLIP], ["1 new clip saved."]))
         self.assertEqual(self.scan_record(), (18, [*events, (46.0, "squad_wipe")], [FIGHT_CLIP, ASSIST_CLIP, WIPE_CLIP]))
         self.assert_covers(WIPE_CLIP, 39, 48)
         for path in files.keys() - {SessionCache(self.out).path}:
@@ -171,7 +171,7 @@ class FullScanTests(unittest.TestCase):
         w.stop()
         w.wait()
         self.assertTrue(finished)
-        self.assertEqual(self.messages, ["Auto-scan saved 3 new clip(s)."])
+        self.assertEqual(self.messages, ["3 new clips saved."])
         # Turbo looks only at the first picture of every chunk, so a banner is seen up to 3 seconds late.
         events = [(9.0, "knock"), (12.0, "elimination"), (24.0, "assist"), (48.0, "squad_wipe")]
         last_chunk, found, files = self.scan_record()
