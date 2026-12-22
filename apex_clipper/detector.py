@@ -37,6 +37,8 @@ def _get_cv2() -> Any:
 # while excluding LOW AMMO (y~0.57), Knockdown Shield (y~0.82), upper death banners, and top-right killfeed.
 APEX_FEED_ROI_NORM: tuple[float, float, float, float] = (0.34, 0.645, 0.66, 0.800)
 _REF_W, _REF_H = 616, 168
+# While you spectate a teammate, Apex draws a solid black key-hint bar along the bottom of the screen.
+SPECTATE_STRIP_NORM: tuple[float, float, float, float] = (0.0, 0.95, 1.0, 1.0)
 
 _REJECT_RE = re.compile(
     r"ASS[I1]ST|SH[I1]ELD|PLAY[I1]NG\s*W[I1]TH\s*SQUAD|YOU\s*WERE|LOW\s*AMM|LOW\s*HEALTH"
@@ -66,9 +68,10 @@ _KEYWORD_STRIP_RE = re.compile(
 @dataclass(frozen=True)
 class Event:
     time_sec: float
-    kind: str  # "knock" | "elimination" | "squad_wipe"
+    kind: str  # "knock" | "elimination" | "squad_wipe" | "assist"
     text: str
     score: float
+    x: int = -1  # left edge of the banner keyword in the normalized crop, -1 = unknown
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,11 @@ def classify_banner_text(text: str) -> str | None:
     if _ELIM_RE.search(text):
         return "elimination"
     return None
+
+
+def is_spectating(strip_bgr: np.ndarray) -> bool:
+    """Return True if the bottom strip of a full frame shows the spectate screen's black key-hint bar."""
+    return float((strip_bgr.max(axis=2) < 16).mean()) >= 0.6
 
 
 class ApexDetector:

@@ -35,6 +35,7 @@ class WatcherWorker(QThread):
     clip_saved = Signal(str)                 # exported mp4 path
     batch_finished = Signal(int, list, str)  # (new_clip_count, summary_tags, human_message)
     error_occurred = Signal(str)
+    warning_raised = Signal(str, str)        # (kind: "no_sound" | "lost_footage", plain message for the player)
 
     def __init__(self, cfg: AppConfig, parent=None) -> None:
         super().__init__(parent)
@@ -149,6 +150,9 @@ class WatcherWorker(QThread):
             active_stop.set()
         self._wake_event.set()
         terminate_active_ffmpeg(force_kill=True)
+
+    def forget_sessions(self, session_ids: list[str]) -> None:
+        """The player deleted these recordings on purpose, so never report them as lost footage."""
 
     def _snapshot(self) -> tuple[AppConfig, bool, list[SteamSession], bool]:
         with self._lock:

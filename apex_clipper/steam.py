@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 import os
@@ -31,6 +31,9 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _PROC_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
 _D3D11_AUTO_FAILED = False
+_AUDIO_KBPS_RE = re.compile(r"Audio:.*?(\d+) kb/s")
+# Steam writes about 26,000 bytes of audio per second. Pure silence is only container overhead (about 5,300).
+_SILENT_AUDIO_BYTES_PER_SEC = 10_000
 
 
 class _ChunkReadError(RuntimeError):
@@ -87,6 +90,33 @@ class SteamSession:
     chunk_durations: tuple[float, ...] = ()
     mpd_has_dims: bool = True
     cached_size_bytes: int = -1
+    audio_bytes: dict[int, int] = field(default_factory=dict)  # audio chunk number -> file size
+
+    @property
+    def deleted_head_sec(self) -> float:
+        """Seconds Steam already deleted from the start of this recording (its background buffer was full)."""
+        if self.kind == "clip" or not self.video_chunks:
+            return 0.0
+        return max(0, self.video_chunks[0][0] - 1) * self.seg_duration
+
+    def _is_silent_chunk(self, num: int) -> bool:
+        return self.audio_bytes[num] < _SILENT_AUDIO_BYTES_PER_SEC * self.seg_duration
+
+    @property
+    def no_sound(self) -> bool:
+        """True when Steam recorded (almost) only silence."""
+        silent = sum(self._is_silent_chunk(num) for num in self.audio_bytes)
+        return silent > 0 and silent >= 0.9 * len(self.audio_bytes)
+
+    @property
+    def silent_tail_sec(self) -> float:
+        """Length of the unbroken silence at the end of the recording so far."""
+        count = 0
+        for num in sorted(self.audio_bytes, reverse=True):
+            if not self._is_silent_chunk(num):
+                break
+            count += 1
+        return count * self.seg_duration
 
     def chunk_start_sec(self, idx: int) -> float:
         idx = max(0, min(idx, len(self.video_chunks)))
@@ -295,6 +325,7 @@ def parse_session(folder: Path, session_id: str | None = None) -> SteamSession |
 
     v_chunks: list[tuple[int, Path]] = []
     a_chunks: dict[int, Path] = {}
+    audio_bytes: dict[int, int] = {}
     total_bytes = 0
     try:
         total_bytes += v_init.stat().st_size
@@ -309,14 +340,17 @@ def parse_session(folder: Path, session_id: str | None = None) -> SteamSession |
                 if not m:
                     continue
                 try:
-                    total_bytes += entry.stat().st_size
+                    size = entry.stat().st_size
                 except OSError:
-                    pass
+                    size = 0
+                total_bytes += size
                 stream_id, num = m.group(1), int(m.group(2))
                 if stream_id == "0":
                     v_chunks.append((num, Path(entry.path)))
                 else:
                     a_chunks[num] = Path(entry.path)
+                    if size > 0:
+                        audio_bytes[num] = size
     except OSError:
         return None
 
@@ -348,6 +382,7 @@ def parse_session(folder: Path, session_id: str | None = None) -> SteamSession |
         chunk_durations=chunk_durs,
         mpd_has_dims=has_dims,
         cached_size_bytes=total_bytes,
+        audio_bytes=audio_bytes,
     )
 
 
@@ -1461,6 +1496,24 @@ def probe_duration_sec(mp4_path: Path) -> float:
         return 0.0
     h, mins, secs = int(m.group(1)), int(m.group(2)), float(m.group(3))
     return h * 3600.0 + mins * 60.0 + secs
+
+
+def probe_no_sound(mp4_path: Path) -> bool:
+    """Return True if an exported clip's sound track is only silence (Steam's silent AAC is about 2 kb/s)."""
+    try:
+        proc = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-protocol_whitelist", "file", "-i", str(Path(mp4_path).resolve())],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    m = _AUDIO_KBPS_RE.search(proc.stderr or "")
+    return m is not None and int(m.group(1)) < 20
 
 
 def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) -> Path | None:
