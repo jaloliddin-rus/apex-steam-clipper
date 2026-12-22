@@ -1,4 +1,4 @@
-"""The Clips page: cards, stars, order and filters, pictures, deleting and the empty page."""
+"""The Clips page: cards, stars, order and filters, event marks, pictures, seek bar, keys, deleting and the empty page."""
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 from functools import cache
@@ -15,11 +15,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
 import imageio_ffmpeg
-from PySide6.QtCore import QFile, QPoint, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage
+from PySide6.QtCore import QEvent, QFile, QPoint, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QHelpEvent, QImage
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox, QPushButton, QSpinBox, QStyle, QStyleOptionSlider, QSystemTrayIcon
 
 from apex_clipper import clip_widgets, gui
 from apex_clipper.cache import StarredClips
@@ -219,6 +219,7 @@ class CardTests(PageTestCase):
         self.app.processEvents()
         self.assertEqual(win.width(), 820)
         self.assertGreaterEqual(self.star(win, clip).left() - self.rect(win, clip).left(), 270)  # picture and title
+        self.assertGreater(win.seek_slider.width(), 400)
 
     def test_pictures_are_read_only_for_visible_cards_and_only_as_large_as_a_card(self):
         picture = QImage(1280, 720, QImage.Format.Format_RGB32)
@@ -437,6 +438,31 @@ class OrderAndFilterTests(PageTestCase):
         self.assertTrue(win.clip_filter.buttons()[0].isChecked())
 
 
+class EventTests(PageTestCase):
+    def test_marks_of_the_selected_clip(self):
+        with_events, without = self.many(2)
+        history = {"clip_events": {f"{NEW}/{with_events.name}": [[16.0, "knock"], [20.5, "squad_wipe"]]}}
+        (self.clips / ".clipper_state.json").write_text(json.dumps(history), encoding="utf-8")
+        win = self.window()
+        self.assertEqual(win._current_clip, without)
+        self.assertEqual(win.seek_slider._marks, [])
+        win._select_clip(self.item(win, with_events))
+        self.assertEqual(win.seek_slider._marks, [(16.0, "knock"), (20.5, "squad_wipe")])
+
+    def test_marks_of_a_new_clip_are_known_before_the_history_has_them(self):
+        clip = self.many(1)[0]
+        history = {"clip_events": {f"{NEW}/{clip.name}": [[1.0, "knock"]]}}  # from an earlier scan of this recording
+        (self.clips / ".clipper_state.json").write_text(json.dumps(history), encoding="utf-8")
+        win = self.window(show=False)
+        win.worker.clip_saved.emit(str(clip), [(7.0, "knock")])  # while the app is in the tray
+        self.show(win)
+        self.assertEqual(win.seek_slider._marks, [(7.0, "knock")])
+        win.worker.clip_saved.emit(str(clip), [(8.0, "knock")])
+        self.assertEqual(win.seek_slider._marks, [(8.0, "knock")])
+        win.refresh_clips()
+        self.assertEqual(win.seek_slider._marks, [(8.0, "knock")])
+
+
 class PictureTests(PageTestCase):
     def picture(self, path):
         return self.thumbs / f"{NEW}__{path.stem}.jpeg"
@@ -493,6 +519,216 @@ class PictureTests(PageTestCase):
         ffmpeg("-i", str(video()), "-t", "5", "-c", "copy", str(clip))
         win._on_clip_saved(str(clip), [(1.0, "knock")])
         self.wait_for(lambda: self.item(win, clip).length == "0:05")
+
+
+class SeekBarTests(PageTestCase):
+    def handle(self, bar):
+        option = QStyleOptionSlider()
+        bar.initStyleOption(option)
+        return bar.style().subControlRect(QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, bar)
+
+    def place(self, bar, sec, y=None):
+        """Where the mouse has to be for this second."""
+        start, way = bar._way()
+        return QPoint(round(start + way * sec * 1000 / bar.maximum()), bar.height() // 2 if y is None else y)
+
+    def shown_second(self, win):
+        return second_in(win.video_widget.videoSink().videoFrame().toImage())
+
+    def drag(self, bar, *seconds, y=None):
+        QTest.mousePress(bar, LEFT, pos=self.place(bar, seconds[0], y))
+        self.assertTrue(self.handle(bar).contains(self.place(bar, seconds[0])))
+        for sec in seconds[1:]:
+            QTest.mouseMove(bar, self.place(bar, sec, y))
+        QTest.mouseRelease(bar, LEFT, pos=self.place(bar, seconds[-1], y))
+
+    def test_click_and_drag_move_the_video(self):
+        self.many(1, playable=True)
+        win = self.window()
+        bar, player = win.seek_slider, win.player
+        self.assertTrue(player.source().isEmpty())
+        self.drag(bar, 1.0, 5.0, 3.0)  # the clip is not opened yet
+        self.wait_for(lambda: abs(self.shown_second(win) - 3.0) < 0.15)
+        self.assertEqual((player.playbackState(), win.time_label.text()[:4]), (State.PausedState, "00:0"))
+        self.assertIs(win.player_stack.currentWidget(), win.video_widget)
+
+        for seconds in ((4.0,), (2.0, 1.0)):  # paused: a click, then dragging
+            self.drag(bar, *seconds)
+            self.wait_for(lambda: abs(self.shown_second(win) - seconds[-1]) < 0.15)
+            self.assertAlmostEqual(player.position(), seconds[-1] * 1000, delta=30)
+        self.drag(bar, 2.0, 5.0, y=0)  # the outermost row of pixels, above the handle
+        self.wait_for(lambda: abs(self.shown_second(win) - 5.0) < 0.15)
+
+        win.btn_play.click()
+        self.wait_until_it_plays(win)
+        QTest.mousePress(bar, LEFT, pos=self.place(bar, 9.0))
+        QTest.mouseMove(bar, self.place(bar, 11.5))
+        player.positionChanged.emit(6000)  # it plays on, but the handle and the time stay under the mouse
+        self.assertTrue(self.handle(bar).contains(self.place(bar, 11.5)))
+        self.assertEqual(win.time_label.text(), "00:11 / 00:12")
+        QTest.mouseRelease(bar, LEFT, pos=self.place(bar, 11.5))
+        self.wait_for(lambda: player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia)
+        self.drag(bar, 2.0)  # it has ended
+        self.wait_for(lambda: abs(self.shown_second(win) - 2.0) < 0.15)
+        self.assertEqual(player.playbackState(), State.PausedState)
+
+    def test_place_is_kept_while_the_clip_is_being_opened(self):
+        first, _second = self.many(2, playable=True)
+        win = self.window()
+        self.click(win, first)  # opens and plays it
+        self.assertEqual(win.player.mediaStatus(), QMediaPlayer.MediaStatus.LoadingMedia)
+        self.drag(win.seek_slider, 4.0)
+        self.wait_until_it_plays(win)
+        self.assertGreaterEqual(win.player.position(), 3950)
+
+    def test_mark_is_where_the_handle_is_at_that_time(self):
+        bar = clip_widgets.SeekBar()
+        self.addCleanup(bar.deleteLater)
+        bar.resize(300, 16)
+        bar.setRange(0, 48_000)
+        bar.set_marks([(0.0, "knock"), (16.0, "assist"), (27.9, "squad_wipe"), (48.0, "knock")])
+        for sheet, colors in ((gui.DARK_STYLESHEET, clip_widgets._DARK), (gui.LIGHT_STYLESHEET, clip_widgets._LIGHT)):
+            bar.setStyleSheet(sheet)
+            for x, sec, kind in bar._marks_with_place():
+                bar.setValue(round(sec * 1000))
+                self.assertAlmostEqual(self.handle(bar).x() + self.handle(bar).width() / 2, x, delta=0.6)
+                for value in (0, bar.maximum()):  # not played yet, and played
+                    bar.setValue(value)
+                    image = bar.grab().toImage()
+                    color = image.pixelColor(round(x), 8)
+                    self.assertEqual(color.name(), colors["gold" if kind == "squad_wipe" else "mark"])
+                    if kind in ("assist", "squad_wipe"):
+                        self.assertGreater(contrast(color, image.pixelColor(100, 8)) + 1.5 * (kind == "squad_wipe"), 2.5)
+
+    def test_tooltip_near_a_mark(self):
+        bar = clip_widgets.SeekBar()
+        self.addCleanup(bar.deleteLater)
+        bar.setStyleSheet(gui.DARK_STYLESHEET)
+        bar.resize(300, 16)
+        bar.setRange(0, 60_000)
+        bar.set_marks([(10.0, "knock"), (27.9, "squad_wipe"), (28.5, "elimination")])
+        tip = self.spy(clip_widgets, "QToolTip").showText
+        for sec, text in ((28.2, "Squad wipe at 0:27\nElim at 0:28"), (10.5, "Knock at 0:10"), (18.0, "")):
+            pos = self.place(bar, sec)
+            QApplication.sendEvent(bar, QHelpEvent(QEvent.Type.ToolTip, pos, bar.mapToGlobal(pos)))
+            self.assertEqual(tip.call_args.args[1], text)
+
+
+class KeyAndMouseTests(PageTestCase):
+    def press(self, key):
+        QTest.keyClick(QApplication.focusWidget(), key)
+
+    def test_space_and_arrows_reach_what_has_the_focus(self):
+        self.many(2, playable=True)
+        win = self.window()
+        self.assertIs(QApplication.focusWidget(), win.clip_list)  # from the start
+        self.press(Qt.Key.Key_Right)
+        self.wait_for(lambda: win.player.playbackState() == State.PausedState)
+        self.assertEqual(win.player.position(), 5000)
+        self.press(Qt.Key.Key_Left)
+        self.assertEqual(win.player.position(), 0)
+        self.press(Qt.Key.Key_Space)
+        self.wait_until_it_plays(win)
+        self.press(Qt.Key.Key_Space)
+        self.assertEqual(win.player.playbackState(), State.PausedState)
+
+        paused_at = win.player.position()
+        win.btn_mute.setFocus()
+        self.press(Qt.Key.Key_Space)
+        self.assertEqual(win.btn_mute.text(), "Mute")
+        win.vol_slider.setFocus()
+        volume = win.vol_slider.value()
+        self.press(Qt.Key.Key_Left)
+        self.assertEqual(win.vol_slider.value(), volume - 1)
+        win.tabs.setCurrentIndex(2)
+        win.cb_notify.setFocus()
+        checked = win.cb_notify.isChecked()
+        self.press(Qt.Key.Key_Space)
+        self.assertNotEqual(win.cb_notify.isChecked(), checked)
+        self.assertEqual((win.player.playbackState(), win.player.position()), (State.PausedState, paused_at))
+
+    def test_when_the_player_has_the_keys(self):
+        clip = self.many(1)[0]
+        win = self.window()
+        on = lambda: {key.isEnabled() for key in win._player_keys}  # noqa: E731
+        self.assertEqual(on(), {True})
+        fields = [QLineEdit(win), QSpinBox(win)]
+        for widget in (win.btn_play, win.btn_theme, win.cmb_clip_sort, win.vol_slider, win.tabs.tabBar(), *fields):
+            widget.show()
+            widget.setFocus()
+            self.assertIs(QApplication.focusWidget(), widget)
+            self.assertEqual(on(), {False}, widget)
+        win.clip_list.setFocus()
+        win.tabs.setCurrentIndex(1)
+        win.session_table.setFocus()
+        self.assertEqual(on(), {False})
+        win.tabs.setCurrentIndex(0)
+        win.clip_list.setFocus()
+        self.assertEqual(on(), {True})
+        win._take_out_clip(clip)
+        self.assertIsNone(win._current_clip)
+        self.assertEqual(on(), {False})
+
+    def test_mouse_on_the_page_leaves_the_keys_to_the_list(self):
+        self.many(2, length=20)
+        win = self.window()
+        self.spy(win.player, "play")
+        for widget in (win.btn_play, win.btn_mute, win.vol_slider, win.seek_slider, *win.clip_filter.buttons()):
+            QTest.mouseClick(widget, LEFT)
+            self.assertIs(QApplication.focusWidget(), win.clip_list, widget)
+        self.assertEqual(win.clip_list.count(), 0)  # "Starred" was the last one
+        self.choose(win, "All")
+        QTest.mouseClick(win.cmb_clip_sort, LEFT)
+        QTest.keyClick(win.cmb_clip_sort.view(), Qt.Key.Key_Down)
+        QTest.keyClick(win.cmb_clip_sort.view(), Qt.Key.Key_Return)
+        self.assertEqual(win.cmb_clip_sort.currentText(), "Best")
+        self.assertIs(QApplication.focusWidget(), win.clip_list)
+        self.assertTrue(win._player_keys[0].isEnabled())
+        page = win.tabs.widget(0)
+        policies = {button.text(): button.focusPolicy() for button in page.findChildren(QPushButton)}
+        self.assertEqual({text for text, policy in policies.items() if policy & Qt.FocusPolicy.ClickFocus}, set())
+        for text in ("Refresh", "All", "Play", "Mute", "Show in Explorer", "Open in External Player", "Delete Clip"):
+            self.assertEqual(policies[text], Qt.FocusPolicy.TabFocus, text)
+        self.assertEqual(win.seek_slider.focusPolicy(), Qt.FocusPolicy.NoFocus)
+
+    def test_click_on_the_selected_clip_plays_it(self):
+        other, selected = self.many(2, playable=True)
+        win = self.window()
+        pause = self.spy(win.player, "pause", wraps=win.player.pause)
+        self.click(win, selected)
+        self.wait_until_it_plays(win)
+        self.click(win, selected)  # plays already
+        self.assertEqual(win.player.playbackState(), State.PlayingState)
+        pause.assert_not_called()
+        win.btn_play.click()
+        self.assertEqual(win.player.playbackState(), State.PausedState)
+        self.click(win, selected)
+        self.assertEqual(win.player.playbackState(), State.PlayingState)
+
+        pause.reset_mock()
+        opened = self.spy(win.player, "setSource", wraps=win.player.setSource)
+        self.click(win, other)
+        self.wait_until_it_plays(win)
+        self.assertEqual([Path(call.args[0].toLocalFile()).name for call in opened.call_args_list], ["", other.name])
+        view = win.clip_list.viewport()
+        QTest.mousePress(view, LEFT, pos=self.rect(win, selected).center())
+        self.wait_until_it_plays(win)  # a slow click: it plays before the button is up again
+        QTest.mouseRelease(view, LEFT, pos=self.rect(win, selected).center())
+        self.assertEqual(win.player.playbackState(), State.PlayingState)
+        pause.assert_not_called()
+
+    def test_delete_key_works_only_in_the_list(self):
+        self.many(2)
+        win = self.window()
+        delete = self.spy(gui.QFile, "moveToTrash", side_effect=lambda path: Path(path).unlink() or True)
+        win.btn_play.setFocus()
+        self.press(Qt.Key.Key_Delete)
+        self.question.assert_not_called()
+        win.clip_list.setFocus()
+        self.press(Qt.Key.Key_Delete)
+        self.question.assert_called_once()
+        delete.assert_called_once()
+        self.assertEqual(win.clip_list.count(), 1)
 
 
 class DeleteTests(PageTestCase):

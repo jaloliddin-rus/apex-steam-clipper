@@ -21,6 +21,8 @@ from PySide6.QtGui import QAction, QCloseEvent, QColor, QFontMetrics, QGuiApplic
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSlider,
     QAbstractSpinBox,
     QApplication,
     QButtonGroup,
@@ -49,6 +51,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QSystemTrayIcon,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -59,7 +62,7 @@ from PySide6.QtWidgets import (
 
 from apex_clipper.cache import SessionCache, StarredClips
 from apex_clipper.clip_info import recording_label, recording_start
-from apex_clipper.clip_widgets import DARK_RULES, LIGHT_RULES, Clip, ClipItem, ClipList
+from apex_clipper.clip_widgets import DARK_RULES, LIGHT_RULES, Clip, ClipItem, ClipList, SeekBar
 from apex_clipper.config import (
     AppConfig,
     apply_hardware_defaults_to_config,
@@ -1361,22 +1364,6 @@ class ClipPoster(QLabel):
         painter.end()
 
 
-class ClickableSlider(QSlider):
-    """Horizontal slider that jumps directly to clicked groove position."""
-
-    clicked_value = Signal(int)
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
-            x = int(event.position().x())
-            val = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), x, max(1, self.width()))
-            self.setValue(val)
-            self.clicked_value.emit(val)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-
 def _reveal_in_explorer_win32(path: Path) -> None:
     """Open Explorer and highlight path via Win32 Shell API (immune to explorer.exe comma parsing)."""
     if sys.platform != "win32":
@@ -1825,7 +1812,6 @@ class MainWindow(QMainWindow):
         self._scan_pending = False
         self._current_clip: Path | None = None
         self._seeking = False
-        self._start_ms = 0  # where to start once the player has opened the clip
         self._volume_save_timer = QTimer(self)
         self._volume_save_timer.setSingleShot(True)
         self._volume_save_timer.setInterval(500)
@@ -2079,7 +2065,10 @@ class MainWindow(QMainWindow):
 
         self.clip_list = ClipList()
         self.clip_list.currentItemChanged.connect(self._on_clip_selected)
+        self.clip_list.itemClicked.connect(self._on_clip_clicked)
         self.clip_list.star_clicked.connect(self._on_star_clicked)
+        delete_key = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.clip_list, context=Qt.ShortcutContext.WidgetShortcut)
+        delete_key.activated.connect(self._delete_current_clip)
         l_lay.addWidget(self.clip_list, 1)
 
         self.empty_panel = QWidget()
@@ -2127,19 +2116,20 @@ class MainWindow(QMainWindow):
         v_lay.addWidget(self.player_stack)
         r_lay.addWidget(video_frame, 1)
 
+        self.seek_slider = SeekBar()
+        self.seek_slider.setAccessibleName("Place in the clip")
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.sliderPressed.connect(self._on_seek_start)
+        self.seek_slider.sliderReleased.connect(self._on_seek_end)
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
+        r_lay.addWidget(self.seek_slider)
+
         # Controls bar
         ctrl = QHBoxLayout()
         ctrl.setSpacing(10)
         self.btn_play = QPushButton("Play")
         self.btn_play.setMinimumWidth(78)
         self.btn_play.clicked.connect(self._toggle_play)
-
-        self.seek_slider = ClickableSlider(Qt.Orientation.Horizontal)
-        self.seek_slider.setRange(0, 0)
-        self.seek_slider.sliderPressed.connect(self._on_seek_start)
-        self.seek_slider.sliderReleased.connect(self._on_seek_end)
-        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
-        self.seek_slider.clicked_value.connect(self._on_seek_clicked)
 
         self.time_label = QLabel("00:00 / 00:00")
         self.time_label.setStyleSheet("font-family: Consolas, monospace;")
@@ -2149,14 +2139,15 @@ class MainWindow(QMainWindow):
         self.btn_mute.setToolTip("Mute or unmute clip playback.")
         self.btn_mute.clicked.connect(self._toggle_mute)
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setAccessibleName("Volume")
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(0 if self.cfg.player_muted else self.cfg.player_volume)
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
 
         ctrl.addWidget(self.btn_play)
-        ctrl.addWidget(self.seek_slider, 1)
         ctrl.addWidget(self.time_label)
+        ctrl.addStretch(1)
         ctrl.addWidget(self.btn_mute)
         ctrl.addWidget(self.vol_slider)
         r_lay.addLayout(ctrl)
@@ -2181,6 +2172,8 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right)
         splitter.setSizes([360, 740])
         lay.addWidget(splitter, 1)
+        for widget in (*tab.findChildren(QPushButton), self.vol_slider, self.cmb_clip_session, self.cmb_clip_sort):
+            widget.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the player keys from the list
         return tab
 
     def _build_sessions_tab(self) -> QWidget:
@@ -2960,18 +2953,24 @@ class MainWindow(QMainWindow):
         self.tray.show()  # Register the icon even if Windows Explorer is still starting.
 
     def _setup_shortcuts(self) -> None:
-        def _can_use_player_shortcut() -> bool:
-            if self.tabs.currentIndex() != 0 or self._current_clip is None:
-                return False
-            fw = QApplication.focusWidget()
-            return not isinstance(fw, (QLineEdit, QAbstractSpinBox))
+        self._player_keys = [
+            QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_play),
+            QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._seek_relative(-5000)),
+            QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._seek_relative(5000)),
+        ]
+        QApplication.instance().focusChanged.connect(self._update_player_keys)
+        self.tabs.currentChanged.connect(self._update_player_keys)
+        self.clip_list.setFocus()  # else the first button in the header would get the keys
 
-        sc_play = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        sc_play.activated.connect(lambda: self._toggle_play() if _can_use_player_shortcut() else None)
-        sc_back = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
-        sc_back.activated.connect(lambda: self._seek_relative(-5000) if _can_use_player_shortcut() else None)
-        sc_fwd = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
-        sc_fwd.activated.connect(lambda: self._seek_relative(5000) if _can_use_player_shortcut() else None)
+    def _update_player_keys(self, *_args) -> None:
+        """Space, Left and Right belong to the player, but not while they are needed by what has the focus."""
+        needs_keys = (QAbstractButton, QComboBox, QAbstractSlider, QLineEdit, QAbstractSpinBox, QTabBar)
+        for key in self._player_keys:
+            key.setEnabled(
+                self.tabs.currentIndex() == 0
+                and self._current_clip is not None
+                and not isinstance(QApplication.focusWidget(), needs_keys)
+            )
 
     # ---------- Window / Tray Lifecycle ----------
     def set_instance_server(self, server) -> None:
@@ -3834,6 +3833,7 @@ class MainWindow(QMainWindow):
         has_clip = self._current_clip is not None
         for w in (self.btn_play, self.seek_slider, self.btn_reveal, self.btn_external, self.btn_delete):
             w.setEnabled(has_clip)
+        self._update_player_keys()
 
     def _enqueue_thumbs(self, pairs: list[tuple[Path, Path, float | None]]) -> None:
         """(clip, picture file, second of the clip that it shows). None: the picture is there, only the length is missing."""
@@ -3977,10 +3977,15 @@ class MainWindow(QMainWindow):
         self._current_clip = p
         self._show_clip_details()
         if not (self._suppress_autoplay and same):
-            self._release_player()  # An open clip cannot be replaced by a scan, so only open it to play it.
+            self._release_player()  # An open clip cannot be replaced by a scan, so it is only opened when it is needed.
         self._sync_player_view()
         self._update_clip_actions_enabled()
         if not self._suppress_autoplay and self.isVisible() and self.tabs.currentIndex() == 0:
+            self._toggle_play()
+
+    def _on_clip_clicked(self, _item: QListWidgetItem) -> None:
+        """For a click on the clip that was selected already. A click on another one has started it before this comes."""
+        if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             self._toggle_play()
 
     def _show_no_clip(self) -> None:
@@ -3991,11 +3996,12 @@ class MainWindow(QMainWindow):
         self._update_clip_actions_enabled()
 
     def _show_clip_details(self) -> None:
-        """Title above the player."""
+        """Title above the player, and the marks on the seek bar."""
         item = self._clip_items[str(self._current_clip)]
         facts = [item.clip.title, item.clip.when] + ["No sound"] * item.silent
         self.now_playing_label.setText("  ·  ".join(facts))
         self.now_playing_label.setToolTip(item.clip.path.name)
+        self.seek_slider.set_marks(self._clip_events.get(self._clip_cache_key(item.clip.path, item.clip.session), []))
 
     def _show_known_duration(self) -> None:
         dur = self._clip_durations.get(self._clip_cache_key(self._current_clip), 0.0) if self._current_clip else 0.0
@@ -4012,15 +4018,18 @@ class MainWindow(QMainWindow):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         elif self._current_clip is not None:
-            if self.player.source().isEmpty():
-                self._start_ms = self.seek_slider.value()
-                self.player.setSource(QUrl.fromLocalFile(str(self._current_clip)))
+            self._open_clip()
             self.player.play()
 
+    def _open_clip(self) -> None:
+        if self.player.source().isEmpty():
+            self.player.setSource(QUrl.fromLocalFile(str(self._current_clip)))
+
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
-        if status == QMediaPlayer.MediaStatus.LoadedMedia and self._start_ms:
-            self.player.setPosition(self._start_ms)
-            self._start_ms = 0
+        # Once a clip is open, it goes to the place where the handle was put before.
+        place = self.seek_slider.value()
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and not self._seeking and self.player.position() != place:
+            self.player.setPosition(place)
 
     def _sync_player_view(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
@@ -4038,7 +4047,7 @@ class MainWindow(QMainWindow):
     def _on_position_changed(self, pos: int) -> None:
         if not self._seeking:
             self.seek_slider.setValue(pos)
-        self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.seek_slider.maximum())}")
+            self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _on_duration_changed(self, dur: int) -> None:
         self.seek_slider.setRange(0, dur)
@@ -4049,14 +4058,22 @@ class MainWindow(QMainWindow):
 
     def _on_seek_end(self) -> None:
         self._seeking = False
-        self.player.setPosition(self.seek_slider.value())
+        self._seek(self.seek_slider.value())
 
     def _on_seek_moved(self, val: int) -> None:
         self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.seek_slider.maximum())}")
 
-    def _on_seek_clicked(self, val: int) -> None:
-        self.player.setPosition(val)
-        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.seek_slider.maximum())}")
+    def _seek(self, ms: int) -> None:
+        """Move the video. If it was not opened yet, or has ended, it stands still there."""
+        stopped = (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+            and self.player.mediaStatus() != QMediaPlayer.MediaStatus.LoadingMedia
+        )
+        self._open_clip()
+        self.player.setPosition(ms)  # does nothing while the clip is being opened: see _on_media_status_changed
+        if stopped:
+            self.player.pause()
+        self.time_label.setText(f"{_fmt_ms(ms)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _seek_relative(self, delta_ms: int) -> None:
         dur = self.seek_slider.maximum()
@@ -4064,7 +4081,7 @@ class MainWindow(QMainWindow):
             return
         new_pos = max(0, min(dur, self.seek_slider.value() + delta_ms))
         self.seek_slider.setValue(new_pos)
-        self._on_seek_clicked(new_pos)
+        self._seek(new_pos)
 
     def _toggle_mute(self) -> None:
         self.vol_slider.setValue(self.cfg.player_volume if self.cfg.player_muted else 0)

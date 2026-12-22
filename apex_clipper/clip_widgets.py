@@ -1,4 +1,4 @@
-"""The list of the Clips page: a card for every clip."""
+"""What the Clips page is made of: a card for every clip, and the seek bar with a mark for everything that happens in it."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,6 +14,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QImageReader,
+    QMouseEvent,
     QPainter,
     QPen,
     QPixmap,
@@ -25,13 +26,16 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
+    QSlider,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionSlider,
     QStyleOptionViewItem,
+    QToolTip,
     QWidget,
 )
 
-from apex_clipper.clip_info import ClipInfo, parse_clip_name, when_text
+from apex_clipper.clip_info import ClipInfo, event_label, parse_clip_name, when_text
 
 # Both themes: rules that gui.py adds to its style sheets, and the colors of what is painted here.
 DARK_RULES = """
@@ -55,10 +59,12 @@ QPushButton#ClipFilter:checked {
 }
 """
 _DARK = {
-    "muted": "#a3b0c4", "gold": "#fbbf24", "star edge": "#fbbf24", "tag": "#2b2212", "tag edge": "#f59e0b", "tag text": "#fcd34d",
+    "muted": "#a3b0c4", "gold": "#fbbf24", "star edge": "#fbbf24", "wipe edge": "#121418", "mark": "#f1f5f9", "mark edge": "#121418",
+    "tag": "#2b2212", "tag edge": "#f59e0b", "tag text": "#fcd34d",
 }
 _LIGHT = {
-    "muted": "#526071", "gold": "#fbbf24", "star edge": "#a16207", "tag": "#fef6e4", "tag edge": "#d97706", "tag text": "#92400e",
+    "muted": "#526071", "gold": "#fbbf24", "star edge": "#a16207", "wipe edge": "#a16207", "mark": "#1f2937", "mark edge": "#f5f6f8",
+    "tag": "#fef6e4", "tag edge": "#d97706", "tag text": "#92400e",
 }
 
 _PICTURE = QSize(128, 72)
@@ -273,3 +279,73 @@ class ClipList(QListWidget):
                     self.star_clicked.emit(pressed)
             return True
         return super().viewportEvent(event)
+
+
+class SeekBar(QSlider):
+    """The place in the video, in milliseconds, with a mark for everything that happens in the clip."""
+
+    def __init__(self) -> None:
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._marks: list[tuple[float, str]] = []
+
+    def set_marks(self, marks: list[tuple[float, str]]) -> None:
+        """(seconds into the clip, kind of event), as in SessionCache.clip_events"""
+        self._marks = marks
+        self.update()
+
+    def _way(self) -> tuple[float, float]:
+        """Where the middle of the handle is at the start of the clip, and how far it goes."""
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        groove, handle = (
+            self.style().subControlRect(QStyle.ComplexControl.CC_Slider, option, part, self)
+            for part in (QStyle.SubControl.SC_SliderGroove, QStyle.SubControl.SC_SliderHandle)
+        )
+        return groove.left() + handle.width() / 2, groove.width() - handle.width()
+
+    def _marks_with_place(self) -> list[tuple[float, float, str]]:
+        """(x, seconds into the clip, kind of event)"""
+        if self.maximum() <= 0:
+            return []
+        start, way = self._way()
+        return [(start + way * sec * 1000 / self.maximum(), sec, kind) for sec, kind in self._marks]
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            start, way = self._way()
+            self.setValue(round((event.position().x() - start) / way * self.maximum()))
+            # The handle is under the mouse now, so QSlider drags it. It looks at the height too: a press above it counts.
+            event = QMouseEvent(
+                event.type(), QPointF(event.position().x(), self.height() / 2), event.globalPosition(),
+                event.button(), event.buttons(), event.modifiers(),
+            )
+        super().mousePressEvent(event)
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            near = [
+                f"{event_label(kind)} at {clock_text(sec)}"
+                for x, sec, kind in self._marks_with_place()
+                if abs(x - event.pos().x()) <= 6
+            ]
+            QToolTip.showText(event.globalPos(), "\n".join(near), self)
+            return True
+        return super().event(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        colors = _colors(self)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        y = self.height() / 2
+        for x, _sec, kind in sorted(self._marks_with_place(), key=lambda mark: mark[2] == "squad_wipe"):  # these on top
+            if kind == "squad_wipe":
+                painter.setPen(QColor(colors["wipe edge"]))
+                painter.setBrush(QColor(colors["gold"]))
+                painter.drawPolygon([QPointF(x, y - 7), QPointF(x + 6, y), QPointF(x, y + 7), QPointF(x - 6, y)])
+            else:
+                painter.setPen(QColor(colors["mark edge"]))
+                painter.setBrush(QColor(colors["mark"]))
+                painter.drawRect(QRectF(x - 2, y - 6, 4, 12))
+        painter.end()
