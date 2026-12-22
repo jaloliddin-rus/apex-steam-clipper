@@ -106,9 +106,10 @@ class Clip:
         return parse_clip_name(self.path.name)
 
     @cached_property
-    def start(self) -> datetime:
-        """When it was played. For a file that the app did not name: the time of the file."""
-        return (self.info and self.info.start) or datetime.fromtimestamp(self.mtime)
+    def start(self) -> float:
+        """When it was played, in seconds since 1970. For a file that the app did not name: the time of the file."""
+        begin = self.info and self.info.start
+        return begin.timestamp() if begin else self.mtime
 
     @property
     def title(self) -> str:
@@ -116,7 +117,7 @@ class Clip:
 
     @property
     def when(self) -> str:
-        return when_text(self.start)
+        return when_text(datetime.fromtimestamp(max(0, self.start)))  # Windows knows no local time before 1970
 
 
 class ClipItem(QListWidgetItem):
@@ -225,7 +226,9 @@ class _CardPainter(QStyledItemDelegate):
         line = layout.createLine()
         line.setLineWidth(width)
         layout.endLayout()
-        first, rest = text[: line.textLength()], text[line.textLength() :]
+        # Qt counts an emoji as two characters, Python as one.
+        end = len(text.encode("utf-16-le", "surrogatepass")[: line.textLength() * 2].decode("utf-16-le", "surrogatepass"))
+        first, rest = text[:end], text[end:]
         return [first, QFontMetrics(font).elidedText(rest, Qt.TextElideMode.ElideRight, width)] if rest else [first]
 
     @staticmethod

@@ -212,6 +212,13 @@ class CardTests(PageTestCase):
             self.assertTrue(lines[1].endswith("…"))
             self.assertLessEqual(max(QFontMetrics(font).horizontalAdvance(line.strip()) for line in lines), width)
 
+    def test_title_with_emoji_is_broken_between_two_words(self):
+        font = QFont()
+        first = "\U0001f525" * 6 + " my best squad"
+        width = QFontMetrics(font).horizontalAdvance(first) + 3
+        lines = clip_widgets._CardPainter._two_lines(f"{first} wipe ever", font, width)
+        self.assertEqual([line.strip() for line in lines], [first, "wipe ever"])
+
     def test_titles_have_room_in_the_smallest_window(self):
         clip = self.many(9)[-1]
         win = self.window()
@@ -314,8 +321,8 @@ class OrderAndFilterTests(PageTestCase):
         super().setUp()
         # The file dates say the opposite of the times at which the clips were played.
         self.wipe = self.add("apex_20261221_220611_c02499_46m10s_wipe.mp4", NEW, length=30, mtime=1_700_000_000)
-        self.knocks = self.add("apex_20261221_220611_10m00s_2knocks_elim.mp4", NEW, length=50, mtime=1_700_000_100)
-        self.old_knocks = self.add("apex_20261220_200000_10m00s_2knocks_elim.mp4", OLD, length=50, mtime=1_700_000_200)
+        self.knocks = self.add("apex_20261221_220611_10m00s_2knocks_elim.mp4", NEW, length=50.1, mtime=1_700_000_100)
+        self.old_knocks = self.add("apex_20261220_200000_10m00s_2knocks_elim.mp4", OLD, length=50.4, mtime=1_700_000_200)
         self.elim = self.add("apex_20261220_200000_05m00s_elim.mp4", OLD, mtime=1_700_000_300)
         self.own = self.add("mine.mp4", mtime=1_700_000_400)
 
@@ -324,13 +331,21 @@ class OrderAndFilterTests(PageTestCase):
         order = {
             "Newest": [self.wipe, self.knocks, self.old_knocks, self.elim, self.own],
             "Best": [self.knocks, self.old_knocks, self.wipe, self.elim, self.own],
-            "Longest": [self.knocks, self.old_knocks, self.wipe, self.elim, self.own],  # the last two are unknown
+            # The first two are both shown as 0:50, so the newer one comes first. The last two are unknown.
+            "Longest": [self.knocks, self.old_knocks, self.wipe, self.elim, self.own],
         }
         self.assertEqual([win.cmb_clip_sort.itemText(i) for i in range(win.cmb_clip_sort.count())], list(order))
         for text, clips in order.items():
             win.cmb_clip_sort.setCurrentText(text)
             self.assertEqual(self.names(win), [clip.name for clip in clips], text)
         self.assertEqual(win._current_clip, self.wipe)
+
+    def test_own_videos_with_file_dates_that_windows_cannot_read(self):
+        no_date = self.add("no date.mp4", mtime=0)  # some programs write this when they know no date
+        older = self.add("older.mp4", mtime=-86_400 * 365)
+        win = self.window()
+        self.assertEqual(self.names(win)[-3:], [self.own.name, no_date.name, older.name])
+        self.assertEqual(self.item(win, no_date).text(), f"no date, {when_text(datetime.fromtimestamp(0))}")
 
     def test_filters_work_together_with_the_session_list(self):
         win = self.window()
@@ -1041,20 +1056,30 @@ class TitleAndEmptyPageTests(PageTestCase):
         self.assertEqual(win.now_playing_label.toolTip(), silent.name)
 
     def test_page_without_clips(self):
-        for idle_sec, when in ((180.0, "about 3 minutes after the game"), (20.0, "about 1 minute after the game")):
+        for idle_sec, when in ((180.0, "about 3 minutes after you close"), (20.0, "about 1 minute after you close")):
             win = self.window(idle_sec=idle_sec)
             self.assertTrue(win.empty_panel.isVisible())
             self.assertTrue(win.empty_label.text().startswith("No clips yet."))
             self.assertIn(when, win.empty_label.text())
+            self.assertIn("if Steam records it", win.empty_label.text())
         self.assertNotEqual(win.btn_empty_go_sessions.objectName(), "PrimaryBtn")
         win.btn_pause.click()
         self.assertIn("Auto-Watch is off", win.empty_label.text())
-        self.assertNotIn("after the game", win.empty_label.text())
+        self.assertNotIn("after you close", win.empty_label.text())
         win.btn_pause.click()
         self.assertIn(when, win.empty_label.text())
         self.assertEqual(win.btn_empty_go_sessions.text(), "Scan older recordings")
         QTest.mouseClick(win.btn_empty_go_sessions, LEFT)
         self.assertEqual(win.tabs.currentIndex(), 1)
+
+    def test_first_clip_is_selected_but_does_not_play(self):
+        win = self.window()
+        play = self.spy(win.player, "play")
+        clip = self.many(1)[0]
+        win.worker.clip_saved.emit(str(clip), [])
+        self.assertEqual((win._current_clip, win.clip_list.currentItem()), (clip, self.item(win, clip)))
+        self.assertEqual((win.btn_play.isEnabled(), win.empty_panel.isVisible()), (True, False))
+        play.assert_not_called()
 
     def test_filter_that_fits_no_clip(self):
         clip = self.many(1)[0]

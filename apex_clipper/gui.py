@@ -3701,9 +3701,9 @@ class MainWindow(QMainWindow):
         value = {
             "Newest": 0,
             "Best": clip.info.score if clip.info else 0,
-            "Longest": self._clip_durations.get(self._clip_cache_key(clip.path, clip.session), 0),
+            "Longest": int(self._clip_durations.get(self._clip_cache_key(clip.path, clip.session), 0)),  # as the card shows it
         }[self.cmb_clip_sort.currentText()]
-        return -value, -clip.start.timestamp(), clip.path.name
+        return -value, -clip.start, clip.path.name
 
     def _populate_clip_list(self, *, select_newest: bool = False) -> None:
         clips = sorted(filter(self._fits_filter, self._all_clip_entries), key=self._clip_order)
@@ -3772,7 +3772,10 @@ class MainWindow(QMainWindow):
             text = "No clips yet.\n\nAuto-Watch is off, so clips do not appear here by themselves. You can turn it on at the top."
         else:
             minutes = max(1, round(self.cfg.idle_sec / 60))
-            text = f"No clips yet.\n\nThey appear here by themselves about {minutes} minute{'s' if minutes > 1 else ''} after the game."
+            text = (
+                f"No clips yet.\n\nThey appear here by themselves about {minutes} minute{'s' if minutes > 1 else ''} "
+                "after you close the game, if Steam records it."
+            )
         self.empty_label.setText(text)
         self.btn_empty_go_sessions.setVisible(not self._all_clip_entries)
 
