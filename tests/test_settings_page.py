@@ -202,6 +202,12 @@ class SettingsPageCase(unittest.TestCase):
         win.tabs.setCurrentIndex(tab)
         return win
 
+    def add_clip(self) -> None:
+        clip = self.clips / "2026-12-21_22-06-11" / "apex_20261221_220611_00m30s_knock.mp4"
+        clip.parent.mkdir(parents=True)
+        clip.write_bytes(b"x")
+        self.enterContext(patch.object(gui.MainWindow, "_enqueue_thumbs"))
+
     def status(self, win: gui.MainWindow) -> tuple[str, bool]:
         return win.settings_status.text(), bool(win.settings_status.property("warn"))
 
@@ -375,6 +381,39 @@ class FolderTests(SettingsPageCase):
             win.sp_pre.stepUp()
             win.btn_save_settings.click()
         take_over.assert_not_called()
+
+    def test_clips_folder_is_not_changed_while_a_scan_saves_into_it(self) -> None:
+        win = self.window()
+        new = self.root / "new"
+        for seconds, (owner, flag) in enumerate(((win, "_scan_pending"), (win, "_is_scanning"), (win.worker, "_scanning")), 20):
+            with self.subTest(flag), patch.object(owner, flag, True):
+                self.warning.reset_mock()
+                win.sp_pre.setValue(seconds)
+                win.ed_out_dir.setText(str(new))
+                win.btn_save_settings.click()
+                self.assertIn("A scan is running", self.warning.call_args.args[2])
+                self.assertNotEqual(win.cfg.pre_sec, seconds)
+                self.assertFalse(new.exists())
+                win.ed_out_dir.setText(str(self.clips) + "\\")  # the old folder again, and that is no change
+                win.btn_save_settings.click()
+                self.assertEqual(load_config().pre_sec, seconds)
+                self.warning.assert_called_once()
+        win.ed_out_dir.setText(str(new))
+        win.btn_save_settings.click()
+        self.assertEqual(load_config().output_dir, str(new))
+
+    def test_save_tells_where_the_clips_are_that_the_app_no_longer_shows(self) -> None:
+        self.add_clip()
+        win = self.window()
+        for folder, clips_after, text in (
+            (self.clips.as_posix().upper(), 1, "App settings saved."),  # the same folder
+            (str(self.root / "new"), 0, f"App settings saved. The clips that you already have stay in {self.clips.as_posix().upper()}."),
+            (str(self.root / "third"), 0, "App settings saved."),
+        ):
+            with self.subTest(folder=folder):
+                win.ed_out_dir.setText(folder)
+                win.btn_save_settings.click()
+                self.assertEqual((win.clip_list.count(), self.status(win)), (clips_after, (text, False)))
 
     def test_clips_folder_that_cannot_be_written_is_not_saved(self) -> None:
         (self.root / "file").write_bytes(b"x")

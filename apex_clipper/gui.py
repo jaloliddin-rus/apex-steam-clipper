@@ -4387,9 +4387,19 @@ class MainWindow(QMainWindow):
         if is_unc_or_device_path(out_dir):
             QMessageBox.warning(self, "Exported Clips Folder", "Network (UNC) or device paths are not supported.\n\nNothing was saved.")
             return False
-        if out_dir != self.cfg.output_dir:
+        old_out_dir, had_clips = self.cfg.output_dir, bool(self._all_clip_entries)
+        other_out_dir = Path(out_dir) != Path(old_out_dir)
+        if other_out_dir:
+            if self._scan_pending or self._is_scanning or self.worker.is_scanning():
+                QMessageBox.warning(  # or its recordings would be scanned again, and its clips saved a second time
+                    self,
+                    "Exported Clips Folder",
+                    "A scan is running, and it saves its clips in the old folder. Wait until it is finished, or stop it, "
+                    "and then change the clips folder.\n\nYour settings were not saved.",
+                )
+                return False
             try:
-                SessionCache(Path(out_dir)).take_over(Path(self.cfg.output_dir))
+                SessionCache(Path(out_dir)).take_over(Path(old_out_dir))
             except OSError as exc:
                 QMessageBox.warning(
                     self,
@@ -4413,6 +4423,9 @@ class MainWindow(QMainWindow):
         self.ed_rec_dir.setText(rec_dir)
         self.ed_out_dir.setText(out_dir)
         self._mark_saved(**self._app_form())
+        if other_out_dir and had_clips:
+            path = old_out_dir.replace("\\", "\\\u200b")  # may be broken there, or a long one is cut off in a small window
+            status_msg += f" The clips that you already have stay in {path}."
         self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
         if self._steam_form_dirty and self._steam_needs_apply():
             warn = True
