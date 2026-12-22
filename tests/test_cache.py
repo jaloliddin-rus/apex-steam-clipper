@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from apex_clipper.cache import SessionCache
 from apex_clipper.steam import discover_sessions_in_path
@@ -29,6 +30,17 @@ class SessionCacheTests(unittest.TestCase):
 
             cache.remove(session.session_id)
             self.assertEqual(cache.status(session), "new")
+
+    def test_history_that_cannot_be_read_for_a_moment_is_not_lost(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            session = self._create_session(root)
+            (root / ".clipper_state.json").write_text('{"older session": 17}', encoding="utf-8")
+            cache = SessionCache(root)
+            with patch.object(Path, "read_text", side_effect=PermissionError("open in another program")):
+                cache.record(session, speed_mode="accurate", windows=[], clip_paths=[])
+            again = SessionCache(root)
+            self.assertEqual((again.last_chunk("older session"), again.status(session)), (17, "cached"))
 
     def test_resaving_legacy_events_omits_recognized_names(self):
         with tempfile.TemporaryDirectory() as tmp:

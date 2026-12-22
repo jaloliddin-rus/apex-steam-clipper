@@ -12,7 +12,6 @@ from pathlib import Path
 import queue
 import re
 import sys
-import tempfile
 import threading
 import time
 
@@ -69,6 +68,7 @@ from apex_clipper.config import (
     is_unc_or_device_path,
     save_config,
     set_autostart_enabled,
+    write_text_atomic,
 )
 from apex_clipper.hardware import clear_hardware_cache, detect_hardware, recommend_app_defaults, recommend_auto_decode_workers
 from apex_clipper.steam import (
@@ -3759,17 +3759,7 @@ class MainWindow(QMainWindow):
             thumbs_dir.mkdir(parents=True, exist_ok=True)
             if is_reparse_point(thumbs_dir):
                 return
-            fd, tmp_name = tempfile.mkstemp(prefix=".dur_", suffix=".tmp", dir=str(thumbs_dir))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(data, indent=2))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_path, cache_path)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
+            write_text_atomic(cache_path, json.dumps(data, indent=2))
         except OSError as exc:
             logger.warning("Failed to save clip details cache at %s: %s", cache_path, exc)
 

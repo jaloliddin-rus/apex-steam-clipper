@@ -1375,6 +1375,7 @@ def export_clip(
     try:
         if cancel_event is not None and cancel_event.is_set():
             return None
+        part_path.touch()  # fails at once if the folder cannot be written, while tempfile would try for hours
         with tempfile.TemporaryDirectory(prefix=".apex_tmp_", dir=str(output_path.parent)) as td:
             v_tmp = (Path(td) / "v.mp4").resolve()
             present: list[int] = []

@@ -9,7 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
-import tempfile
+import threading
 import threading
 
 APP_NAME = "ApexClipper"
@@ -293,24 +293,30 @@ def load_config(path: Path | None = None) -> AppConfig:
         return AppConfig()
 
 
-def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
-    p = path or config_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(asdict(cfg), indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(p.parent))
-    tmp_path = Path(tmp_name)
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write a small file in one step, so that a crash never leaves half of it.
+
+    tempfile is not used: in a folder that cannot be written, it tries new names for hours on Windows.
+    """
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, p)
+        os.replace(tmp_path, path)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+
+
+def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
+    p = path or config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(p, json.dumps(asdict(cfg), indent=2))
     return p
 
 

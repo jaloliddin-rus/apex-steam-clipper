@@ -3,11 +3,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
-import os
 from pathlib import Path
-import tempfile
 import threading
 
+from apex_clipper.config import write_text_atomic
 from apex_clipper.detector import ClipWindow
 from apex_clipper.steam import SteamSession
 
@@ -38,13 +37,14 @@ class SessionCache:
 
     def load(self) -> None:
         with _CACHE_LOCK:
-            self._entries.clear()
             if not self.path.exists():
+                self._entries.clear()
                 return
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
             except Exception:
-                return
+                return  # keep what is known, or the next record() would forget all other sessions
+            self._entries.clear()
             if not isinstance(raw, dict):
                 return
             for sid, val in raw.items():
@@ -77,20 +77,7 @@ class SessionCache:
         with _CACHE_LOCK:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             payload = {sid: asdict(entry) for sid, entry in sorted(self._entries.items())}
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.output_dir))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(payload, indent=2))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_path, self.path)
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            write_text_atomic(self.path, json.dumps(payload, indent=2))
 
     def get(self, session_id: str) -> CachedSession | None:
         return self._entries.get(session_id)
