@@ -26,11 +26,6 @@ from apex_clipper.steam import (
 )
 
 logger = logging.getLogger("apex_clipper")
-# Windows shows at most 255 characters of a notification.
-_SOUND_ADVICE = (
-    "plug your headphones in again, or restart Steam or the game. "
-    "Also check the Audio Source in Settings: Game audio only can miss Apex."
-)
 
 
 def _failure_cause(exc: Exception) -> str:
@@ -73,7 +68,7 @@ class WatcherWorker(QThread):
     clip_saved = Signal(str)                 # exported mp4 path
     batch_finished = Signal(int, list, str)  # (new_clip_count, summary_tags, human_message)
     error_occurred = Signal(str)
-    warning_raised = Signal(str, str)        # (kind: "no_sound" | "lost_footage", plain message for the player)
+    warning_raised = Signal(str, str)        # (kind: "no_sound_now" | "no_sound" | "lost_footage", plain message)
 
     def __init__(self, cfg: AppConfig, parent=None) -> None:
         super().__init__(parent)
@@ -244,8 +239,9 @@ class WatcherWorker(QThread):
 
     def _warn(self, kind: str, session_id: str, message: str) -> None:
         """Warn the player, but only once per session and kind."""
-        if (kind, session_id) not in self._warned:
-            self._warned.add((kind, session_id))
+        key = (kind.removesuffix("_now"), session_id)
+        if key not in self._warned:
+            self._warned.add(key)
             logger.info("Warning (%s) for %s: %s", kind, session_id, message)
             self.warning_raised.emit(kind, message)
 
@@ -294,10 +290,10 @@ class WatcherWorker(QThread):
             self._seen[name] = (sess.last_chunk_num, sess.seg_duration)
             if sess.silent_tail_sec >= 120.0 and sess.is_growing:
                 self._warn(
-                    "no_sound",
+                    "no_sound_now",
                     name,
                     f"At {time.strftime('%H:%M')} Steam had recorded no sound for 2 minutes. If you could hear Apex, "
-                    + _SOUND_ADVICE,
+                    "close it, wait until Apex Clipper shows Sound OK, and start Apex again.",
                 )
 
         gone = self._seen.keys() - names
@@ -375,7 +371,7 @@ class WatcherWorker(QThread):
                 "no_sound",
                 sess.session_id,
                 "Steam recorded little or no sound in this session, so the new clips may be silent. "
-                "Before you play again, " + _SOUND_ADVICE,
+                "Before you play again, make sure that Apex Clipper shows Sound OK.",
             )
         if res is not None:
             with self._lock:

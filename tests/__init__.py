@@ -10,7 +10,7 @@ atexit.register(_folder.cleanup)
 os.environ["APPDATA"] = _folder.name
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from apex_clipper import config, steam_config  # noqa: E402  (after the settings above)
+from apex_clipper import config, sound, steam_config  # noqa: E402  (after the settings above)
 
 _open_key = winreg.OpenKey
 
@@ -23,4 +23,13 @@ def _open_harmless_key(key, sub_key, *args, **kwargs):
 
 winreg.OpenKey = _open_harmless_key
 steam_config.find_steam_path = lambda: None  # it also looks in C:\Program Files
+
+
+def _no_real_sound(*args, **kwargs):
+    raise OSError("Not in tests: the real sound output")
+
+
+real_play_alarm = sound.play_alarm
+for _name in ("output_state", "clock_error", "play_silence", "play_alarm"):
+    setattr(sound, _name, _no_real_sound)
 config._default_videos_dir = lambda: Path(_folder.name) / "Videos"

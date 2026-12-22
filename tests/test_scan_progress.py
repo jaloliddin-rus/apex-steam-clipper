@@ -688,7 +688,7 @@ class WarningTests(ScanTestCase):
             w._scan_pending_background(self.cfg)
             w._next_sound_check = 0.0
             w._scan_pending_background(self.cfg)
-        self.assertEqual([kind for kind, _ in self.warnings], ["no_sound"])
+        self.assertEqual([kind for kind, _ in self.warnings], ["no_sound_now"])
         self.assertIn("Steam had recorded no sound for 2 minutes", self.warnings[0][1])
         self.assertLess(len(self.warnings[0][1]), 256)  # Windows cuts a longer notification
         with patch.object(SteamSession, "no_sound", new_callable=PropertyMock, return_value=True):

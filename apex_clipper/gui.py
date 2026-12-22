@@ -71,6 +71,7 @@ from apex_clipper.config import (
     write_text_atomic,
 )
 from apex_clipper.hardware import clear_hardware_cache, detect_hardware, recommend_app_defaults, recommend_auto_decode_workers
+from apex_clipper.sound import SoundWatcher, play_alarm, screen_is_free
 from apex_clipper.steam import (
     FolderValidationResult,
     SteamSession,
@@ -401,6 +402,14 @@ QPushButton#WatchToggleOn {
 }
 QPushButton#WatchToggleOn:hover:enabled {
     background-color: #1c3a2d;
+}
+QPushButton#WarnBtn {
+    background-color: #2b2212;
+    border-color: #f59e0b;
+    color: #fcd34d;
+}
+QPushButton#WarnBtn:hover:enabled {
+    background-color: #3a2e18;
 }
 QPushButton#WatchToggleOff {
     background-color: #232834;
@@ -856,6 +865,14 @@ QPushButton#WatchToggleOn {
 QPushButton#WatchToggleOn:hover:enabled {
     background-color: #d7f0e0;
 }
+QPushButton#WarnBtn {
+    background-color: #fef6e4;
+    border-color: #d97706;
+    color: #92400e;
+}
+QPushButton#WarnBtn:hover:enabled {
+    background-color: #fdebc4;
+}
 QPushButton#WatchToggleOff {
     background-color: #eef0f4;
     border-color: #cbd2dc;
@@ -1272,6 +1289,50 @@ _STATE_COLORS = {
     "paused": "#64748b",
     "error": "#ef4444",
 }
+# What the sound check found -> (kind of status, text on the button, headline, explanation)
+_SOUND_TEXTS = {
+    "ok": ("ok", "Sound OK", "Sound OK", "Steam can record your sound. You can start Apex."),
+    "repaired": (
+        "ok",
+        "Sound OK",
+        "Sound OK",
+        "Windows had given your sound a wrong time, which would have made your next recording silent. "
+        "Apex Clipper has repaired it. You can start Apex.",
+    ),
+    "game_only": (
+        "warn",
+        "Check sound",
+        "Apex sound may be missing",
+        "Steam is set to record game audio only, and that can miss Apex. "
+        "Open Settings and choose All system audio as the Audio Source.",
+    ),
+    "bad": (
+        "off",
+        "No sound",
+        "Your next recording will have no sound",
+        "Windows gives your sound a wrong time, so Steam throws it away. Apex Clipper could not repair this by itself. "
+        "Please do this before you play:\n\n"
+        "1. Close Apex if it is open.\n"
+        "2. Unplug your headphones.\n"
+        "3. Wait 5 seconds, then plug them in again.\n\n"
+        "This window turns green when the sound works. If it stays red, restart the PC.",
+    ),
+    "waiting": (
+        "warn",
+        "No sound",
+        "Now plug your headphones in again",
+        "Wait 5 seconds first. This window turns green when the sound works.",
+    ),
+    "bad_now": (
+        "off",
+        "No sound",
+        "This recording has no sound",
+        "Close Apex and wait until this window turns green. Then start Apex again.",
+    ),
+    "no_output": ("unknown", "Sound: ?", "No headphones or speakers found", "Plug them in, and Apex Clipper checks them."),
+    "unknown": ("unknown", "Sound: ?", "Sound not checked yet", "Apex Clipper could not check your sound yet. It keeps trying."),
+}
+_SOUND_BUTTON_STYLES = {"ok": "WatchToggleOn", "warn": "WarnBtn", "off": "DangerBtn", "unknown": "WatchToggleOff"}
 
 
 def _is_cached_thumbnail(path: Path) -> bool:
@@ -1725,6 +1786,48 @@ class FirstRunSetupDialog(QDialog):
         self.accept()
 
 
+class SoundDialog(QDialog):
+    """Says whether the next recording will have sound, and what to do if not. It changes by itself while it is open."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Apex Clipper — Sound check")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)  # never take the keyboard from another program
+        self.setMinimumWidth(440)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+        self.lbl_headline = QLabel()
+        self.lbl_headline.setObjectName("SteamStatusBadge")
+        self.lbl_headline.setStyleSheet("font-size: 15px;")
+        self.lbl_text = QLabel()
+        self.lbl_text.setWordWrap(True)
+        self.lbl_checked = QLabel()
+        self.lbl_checked.setObjectName("MutedHint")
+        self.btn_check = QPushButton("Check now")
+        self.btn_settings = QPushButton("Open Settings")
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.close)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.btn_check)
+        row.addWidget(self.btn_settings)
+        row.addStretch(1)
+        row.addWidget(btn_close)
+        for widget in (self.lbl_headline, self.lbl_text, self.lbl_checked):
+            lay.addWidget(widget)
+        lay.addLayout(row)
+
+    def show_state(self, kind: str, headline: str, text: str, checked_at: str) -> None:
+        self.lbl_headline.setText(headline)
+        self.lbl_headline.setProperty("steamState", kind)
+        _repolish(self.lbl_headline)
+        self.lbl_text.setText(text)
+        self.lbl_checked.setText(f"Last check: {checked_at}" if checked_at else "")
+        self.btn_settings.setVisible(headline == _SOUND_TEXTS["game_only"][2])
+        self.adjustSize()
+
+
 class MainWindow(QMainWindow):
     _thumb_ready = Signal(int, str, str, float, bool)  # (epoch, mp4_path, thumb_path, duration_sec, no_sound)
 
@@ -1772,6 +1875,10 @@ class MainWindow(QMainWindow):
         self._steam_form_dirty: bool = False
         self._steam_banner_dismissed: bool = False
         self._warnings: list[tuple[str, str]] = []  # (kind, message), newest last
+        self._sound_state = "unknown"
+        self._sound_checked_at = ""
+        self._sound_alarmed = False  # stays set until the sound works again
+        self._game_audio_only = False
         self._last_steam_file_sig: tuple[str, int, int] | None = None
         self._last_steam_gate_state: str = ""
         self._last_no_steam_poll: float = 0.0
@@ -1819,8 +1926,12 @@ class MainWindow(QMainWindow):
             self.btn_pause.setObjectName("WatchToggleOff")
             _repolish(self.btn_pause)
             self.tray_pause_action.setText("Turn Auto-Watch ON")
+        self.sound = SoundWatcher(lambda: self.cfg.recordings_dir, self)
+        self.sound.checked.connect(self._on_sound_checked)
+        self.sound_dialog.btn_check.clicked.connect(self.sound.check_now)
         if start_worker:
             self.worker.start()
+            self.sound.start()
 
         if self._initial_ui_loaded:
             self.refresh_clips()
@@ -1850,6 +1961,14 @@ class MainWindow(QMainWindow):
 
         h_lay.addWidget(self.status_dot)
         h_lay.addWidget(self.status_label, 1)
+
+        self.btn_sound = QPushButton()
+        self.btn_sound.clicked.connect(self._open_sound_dialog)
+        h_lay.addWidget(self.btn_sound)
+        self.sound_dialog = SoundDialog(self)
+        self.sound_dialog.btn_settings.clicked.connect(self.sound_dialog.close)
+        self.sound_dialog.btn_settings.clicked.connect(self._open_steam_settings_section)
+        self._show_sound_state()
 
         self.btn_go_sessions = QPushButton("Scan Sessions...")
         self.btn_go_sessions.setObjectName("PrimaryBtn")
@@ -2885,6 +3004,8 @@ class MainWindow(QMainWindow):
         self.restore_window()
         if self._tray_message_opens_clips:
             self._open_clips_tab()
+        elif self._sound_state in ("bad", "bad_now", "waiting"):
+            self._open_sound_dialog()
 
     def _open_sessions_tab(self) -> None:
         self.refresh_sessions()
@@ -2985,6 +3106,7 @@ class MainWindow(QMainWindow):
             self._volume_save_timer.stop()
             self._save_player_volume()
         self._steam_watch_timer.stop()
+        self.sound.stop()
         self._flush_clip_durations()
         try:
             self.player.stop()
@@ -4637,14 +4759,16 @@ class MainWindow(QMainWindow):
         self._update_hardware_summary_label(acc)
 
     def _update_steam_warning_banner(self) -> None:
-        if not self._steam_accounts or self._steam_banner_dismissed:
-            self.steam_banner.setVisible(False)
-            return
-
-        primary = self._steam_accounts[0]
+        primary = self._steam_accounts[0] if self._steam_accounts else None
         try:
-            pgr = read_game_recording_settings(primary.localconfig_path)
+            pgr = read_game_recording_settings(primary.localconfig_path) if primary else None
         except Exception:
+            pgr = None
+        self._game_audio_only = (
+            pgr is not None and pgr.is_recording_apex_in_background and pgr.audio_option == AUDIO_GAME_ONLY
+        )
+        self._show_sound_state()
+        if pgr is None or self._steam_banner_dismissed:
             self.steam_banner.setVisible(False)
             return
 
@@ -4909,7 +5033,56 @@ class MainWindow(QMainWindow):
         else:
             self._show_tray_message(msg)
 
+    # ---------- Sound check ----------
+    def _show_sound_state(self) -> None:
+        works = self._sound_state in ("ok", "repaired")
+        kind, button, headline, text = _SOUND_TEXTS["game_only" if works and self._game_audio_only else self._sound_state]
+        self.btn_sound.setText(button)
+        self.btn_sound.setToolTip(f"{headline}. Click for details.")
+        if self.btn_sound.objectName() != _SOUND_BUTTON_STYLES[kind]:
+            self.btn_sound.setObjectName(_SOUND_BUTTON_STYLES[kind])
+            _repolish(self.btn_sound)
+        self.sound_dialog.show_state(kind, headline, text, self._sound_checked_at)
+
+    def _open_sound_dialog(self) -> None:
+        self._update_steam_warning_banner()  # reads Steam's sound setting again
+        self.sound_dialog.show()
+        self.sound_dialog.raise_()
+        self.sound_dialog.activateWindow()
+
+    def _on_sound_checked(self, state: str, checked_at: str) -> None:
+        before, self._sound_state, self._sound_checked_at = self._sound_state, state, checked_at
+        self._show_sound_state()
+        if state == "bad_now" and before != state:
+            # No window here: it could cover the game.
+            self._sound_alarm("Steam is recording without sound. Close Apex, wait for Sound OK, then start Apex again.")
+        elif state == "bad" and not self._sound_alarmed:
+            self._sound_alarmed = True
+            self._show_sound_problem()
+        elif state in ("ok", "repaired"):
+            self._sound_alarmed = False
+            if before == "bad_now" and screen_is_free():
+                self.sound_dialog.show()  # the player closed Apex after the alarm and waits for this
+
+    def _show_sound_problem(self) -> None:
+        """Alarm and steps, as soon as no game, film or lock screen is in front."""
+        if self._quitting or self._sound_state != "bad":
+            return
+        if not screen_is_free():
+            QTimer.singleShot(5000, self._show_sound_problem)
+            return
+        self._sound_alarm("Your next recording will have no sound. Apex Clipper shows what to do.")
+        self.sound_dialog.show()
+
+    def _sound_alarm(self, message: str) -> None:
+        threading.Thread(target=play_alarm, daemon=True).start()
+        self._show_tray_message(message)
+
     def _on_warning(self, kind: str, message: str) -> None:
+        playing = kind == "no_sound_now"
+        if playing:
+            kind = "no_sound"
+            self.sound.report_silence()  # leads to the alarm, unless it was already given
         if kind == "no_sound":  # only the newest of these counts, but every loss stays in the list
             self._warnings = [w for w in self._warnings if w[0] != kind]
         self._warnings.append((kind, message))
@@ -4918,4 +5091,5 @@ class MainWindow(QMainWindow):
             lines = [f"(+{len(lines) - 3} older)", *lines[-3:]]
         self.lbl_notice.setText("\n".join(lines))
         self.notice_bar.setVisible(True)
-        self._show_tray_message(message)
+        if not playing:
+            self._show_tray_message(message)
