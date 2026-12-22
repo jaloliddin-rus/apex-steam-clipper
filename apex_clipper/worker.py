@@ -65,7 +65,8 @@ class WatcherWorker(QThread):
     progress_changed = Signal(int, str)      # (percent 0..100 or -1 to hide, detail)
     scanning_changed = Signal(bool)          # True while a scan is actively running
     scan_paused_changed = Signal(bool)       # True while an active scan is paused
-    clip_saved = Signal(str)                 # exported mp4 path
+    clip_saved = Signal(str, list)           # (exported mp4 path, what happens in it: ClipWindow.marks)
+    copies_replaced = Signal(str, list)      # (new clip, older clips of the same fight that are in the Recycle Bin now)
     batch_finished = Signal(int, list, str)  # (new_clip_count, summary_tags, human_message)
     error_occurred = Signal(str)
     warning_raised = Signal(str, str)        # (kind: "no_sound_now" | "no_sound" | "lost_footage", plain message)
@@ -336,7 +337,7 @@ class WatcherWorker(QThread):
 
         def on_clip(win: ClipWindow, path: Path) -> None:
             saved_tags.append(win.summary_tag())
-            self.clip_saved.emit(str(path))
+            self.clip_saved.emit(str(path), win.marks)
 
         with self._lock:
             self._active_scan_status = status_txt

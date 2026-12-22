@@ -1920,6 +1920,7 @@ class MainWindow(QMainWindow):
         self.worker.scanning_changed.connect(self._on_scanning_changed)
         self.worker.scan_paused_changed.connect(self._on_scan_paused_changed)
         self.worker.clip_saved.connect(self._on_clip_saved)
+        self.worker.copies_replaced.connect(self._on_copies_replaced)
         self.worker.batch_finished.connect(self._on_batch_finished)
         self.worker.error_occurred.connect(self._on_error)
         self.worker.warning_raised.connect(self._on_warning)
@@ -4948,7 +4949,7 @@ class MainWindow(QMainWindow):
     def _on_scan_paused_changed(self, paused: bool) -> None:
         self.btn_pause_scan.setText("Resume Scan" if paused else "Pause Scan")
 
-    def _on_clip_saved(self, path_str: str) -> None:
+    def _on_clip_saved(self, path_str: str, marks: list = ()) -> None:
         if not self._initial_ui_loaded:
             return
         p = Path(path_str)
@@ -5001,6 +5002,9 @@ class MainWindow(QMainWindow):
             self._update_clip_actions_enabled()
         if not has_thumb or duration is None or no_sound is None:
             self._enqueue_thumbs([(p, thumb_p, not has_thumb)])
+
+    def _on_copies_replaced(self, new_path: str, old_paths: list) -> None:
+        self.refresh_clips()
 
     def _on_batch_finished(self, count: int, tags: list, message: str) -> None:
         self.session_feedback.setText(message)

@@ -165,6 +165,10 @@ class ScanTestCase(unittest.TestCase):
     def clips(self) -> dict[str, float]:
         return {p.stem.split("_", 3)[3]: round(probe_mp4_duration_fast(p)) for p in sorted(self.out.rglob("*.mp4"))}
 
+    def marks(self) -> dict[str, list[tuple[float, str]]]:
+        """What happens in each clip, and when."""
+        return {Path(file).stem.split("_", 3)[3]: marks for file, marks in SessionCache(self.out).clip_events.items()}
+
     def entry(self, sid: str = SID) -> tuple[int, list[tuple[float, str]], int]:
         e = SessionCache(self.out).get(sid)
         return e.last_chunk_num, [(ev["time_sec"], ev["kind"]) for ev in e.events], len(e.clip_files)
@@ -359,6 +363,67 @@ class DeletedFootageTests(ScanTestCase):
         sess = self.record(sid=SID2)
         self.manual(w, FakeDetector((9, "knock"), hook=lambda sec: sec == 40 and shutil.rmtree(sess.folder)), sess)
         self.assertEqual(self.batches[1:], [(1, f"Scan complete — saved 1 clip(s). {note}")])
+
+
+class EventTimesInClipsTests(ScanTestCase):
+    def saved(self, det: FakeDetector, sess: SteamSession, *, force: bool = False) -> list[tuple[str, list, bool]]:
+        """Scan, and return (time in the name, marks, cut) of every clip as the window gets to know them."""
+        w = self.worker()
+        told: list[tuple[str, list]] = []
+        w.clip_saved.connect(lambda path, marks: told.append((Path(path).stem.split("_")[3], marks)))
+        windows: list[ClipWindow] = []
+        real = SessionCache.record
+
+        def record(cache, session, **kwargs) -> None:
+            windows.extend(kwargs["windows"])
+            real(cache, session, **kwargs)
+
+        with patch.object(SessionCache, "record", record):
+            self.manual(w, det, sess, force=force)
+        return [(name, marks, win.cut) for (name, marks), win in zip(told, windows, strict=True)]
+
+    def picture_at(self, name: str, sec: float) -> int:
+        """The second of the recording that the clip shows at this time."""
+        path = next(self.out.rglob(f"*_{name}_*.mp4"))
+        raw = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(path), "-ss", str(sec), "-frames:v", "1",
+             "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"], check=True, capture_output=True, timeout=30,
+        ).stdout
+        return recorded_second(np.frombuffer(raw, np.uint8))
+
+    def test_event_times_fit_the_picture(self) -> None:
+        det = ((13, "knock"), (19, "elimination"), (100, "squad_wipe"))
+        saved = self.saved(FakeDetector(*det), self.record())
+        self.assertEqual(saved, [
+            ("00m07s", [(7.0, "knock"), (13.0, "elimination")], False),  # the clip starts with a chunk, here at 6 s
+            ("01m34s", [(7.0, "squad_wipe")], False),
+        ])
+        self.assertEqual([self.picture_at(name, marks[0][0]) for name, marks, _ in saved], [13, 100])
+        self.assertEqual(self.marks(), {"00m07s_knock_elim": saved[0][1], "01m34s_wipe": saved[1][1]})
+
+    def test_event_times_fit_when_steam_deleted_the_start(self) -> None:
+        self.record()
+        self.delete(1, 20)  # up to 60 s
+        saved = self.saved(FakeDetector((63, "knock"), (100, "knock")), parse_session(self.root / "video" / SID))
+        self.assertEqual(saved, [("00m57s", [(3.0, "knock")], True), ("01m34s", [(7.0, "knock")], False)])
+        self.assertEqual([self.picture_at(name, marks[0][0]) for name, marks, _ in saved], [63, 100])
+
+    def test_event_times_fit_when_steam_deletes_the_start_of_a_clip_during_the_scan(self) -> None:
+        det = FakeDetector((14, "knock"), (18, "elimination"), hook=lambda sec: sec == 29 and self.delete(1, 5))
+        saved = self.saved(det, self.record())  # the knock at 14 s is not in the clip any more
+        self.assertEqual(saved, [("00m08s", [(3.0, "elimination")], True)])
+        self.assertEqual(self.picture_at("00m08s", 3.0), 18)
+
+    def test_event_times_of_a_clip_that_is_kept_because_it_is_more_complete(self) -> None:
+        det = ((22, "knock"), (100, "knock"))
+        first = self.saved(FakeDetector(*det), self.record())
+        self.assertEqual(first[0], ("00m16s", [(7.0, "knock")], False))
+        during = FakeDetector(*det, hook=lambda sec: sec == 29 and self.delete(1, 6))
+        self.assertEqual(self.saved(during, self.record(), force=True), first)
+        self.record()
+        self.delete(1, 6)  # up to 18 s
+        self.assertEqual(self.saved(FakeDetector(*det), parse_session(self.root / "video" / SID), force=True), first)
+        self.assertEqual(self.picture_at("00m16s", 7.0), 22)
 
 
 class ClipFileTests(ScanTestCase):

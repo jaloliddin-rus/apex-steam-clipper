@@ -28,7 +28,8 @@ _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _DIM_RE = re.compile(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})(?:\s|,|\[)")
 _PTS_RE = re.compile(r"pts_time:([0-9.]+)")
 _SHOWINFO_RE = re.compile(r"\bn:\s*(\d+)\b.*?\bpts_time:([0-9.]+)")
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# FFmpeg gets no console window, and lets other programs go first.
+_BACKGROUND = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 _PROC_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
 _D3D11_AUTO_FAILED = False
@@ -914,7 +915,7 @@ def _run_ffmpeg_stream(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        creationflags=_NO_WINDOW,
+        creationflags=_BACKGROUND,
     )
     _register_proc(proc)
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
@@ -1062,7 +1063,7 @@ def _probe_session_dimensions(ffmpeg_exe: str, session: SteamSession) -> tuple[i
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        creationflags=_NO_WINDOW,
+        creationflags=_BACKGROUND,
     )
     _register_proc(proc)
     try:
@@ -1428,7 +1429,7 @@ def export_clip(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=_NO_WINDOW,
+                creationflags=_BACKGROUND,
             )
             _register_proc(proc)
             try:
@@ -1552,7 +1553,7 @@ def _ffmpeg_info(mp4_path: Path) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=_NO_WINDOW,
+            creationflags=_BACKGROUND,
         )
     except OSError:
         return ""
@@ -1624,7 +1625,7 @@ def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) 
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=_NO_WINDOW,
+                creationflags=_BACKGROUND,
             )
         except OSError:
             tmp_thumb.unlink(missing_ok=True)

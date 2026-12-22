@@ -90,9 +90,15 @@ class Event:
 
 @dataclass(frozen=True)
 class ClipWindow:
-    start_sec: float
+    start_sec: float  # once the clip is saved: where its file really starts
     end_sec: float
     events: list[Event]
+    cut: bool = False  # Steam had already deleted the first seconds of this clip
+
+    @property
+    def marks(self) -> list[tuple[float, str]]:
+        """(seconds into the clip, kind) of every event that is in it."""
+        return [(round(ev.time_sec - self.start_sec, 1), ev.kind) for ev in self.events if ev.time_sec >= self.start_sec]
 
     def summary_tag(self) -> str:
         counts = {"knock": 0, "elimination": 0, "squad_wipe": 0, "assist": 0}

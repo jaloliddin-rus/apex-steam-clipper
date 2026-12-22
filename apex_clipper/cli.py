@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from functools import partial
 import logging
 import math
@@ -264,12 +265,20 @@ def scan_session(
                 if on_clip_lost is not None:
                     on_clip_lost(win)
                 continue
-            if wanted_start < 0 < session.deleted_head_sec and out_path.exists():
-                exported: Path | None = out_path  # the clip saved earlier still has its full start
+            # An older file with this name is kept if Steam has deleted the first seconds since then.
+            existed = out_path.exists()
+            too_late = wanted_start < 0 < session.deleted_head_sec
+            first = session.chunk_index_for_time(win.start_sec)
+            there = next((i for i in range(first, total_chunks) if existed or session.video_chunks[i][1].exists()), first)
+            if too_late and existed:
+                exported: Path | None = out_path
+                file_start = max(-session.deleted_head_sec, wanted_start // session.seg_duration * session.seg_duration)
             else:
                 exported = export_clip(session, win.start_sec, win.end_sec, out_path, cancel_event=stop_event)
+                file_start = session.chunk_start_sec(there)
             if exported is None:
                 return None
+            win = replace(win, start_sec=file_start, cut=not existed and (too_late or there > first))
             size_mb = exported.stat().st_size / (1024 * 1024)
             print(
                 f"  saved {session_dir.name}/{exported.name} ({win.end_sec - win.start_sec:.1f}s, {size_mb:.1f} MB) | {ev_desc}"

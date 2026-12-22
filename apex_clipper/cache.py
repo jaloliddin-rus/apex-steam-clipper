@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 import threading
 
+from apex_clipper.clip_info import CHUNK_SEC, parse_clip_name
 from apex_clipper.config import write_text_atomic
 from apex_clipper.detector import ClipWindow
 from apex_clipper.steam import SteamSession
 
+logger = logging.getLogger("apex_clipper")
 CACHE_FILENAME = ".clipper_state.json"
+STARS_FILENAME = "starred_clips.json"
+_CLIP_EVENTS = "clip_events"  # stands in the file next to the recordings
 _CACHE_LOCK = threading.RLock()
 
 
@@ -26,13 +32,28 @@ class CachedSession:
     clip_files: list[str] = field(default_factory=list)
 
 
+def _read_clip_events(raw: object) -> dict[str, list[tuple[float, str]]]:
+    events: dict[str, list[tuple[float, str]]] = {}
+    for file, marks in raw.items() if isinstance(raw, dict) else ():
+        try:
+            events[file] = [(float(sec), str(kind)) for sec, kind in marks]
+        except (TypeError, ValueError):
+            continue
+    return events
+
+
 class SessionCache:
-    """Persistent per-session scan cache (backwards-compatible with legacy {sid: int} files)."""
+    """Persistent per-session scan cache (backwards-compatible with legacy {sid: int} files).
+
+    clip_events tells what happens in each clip: clip file, as in clip_files -> (seconds into the clip, kind of event).
+    It stays when a recording is deleted or forgotten, because its clips stay too.
+    """
 
     def __init__(self, output_dir: Path) -> None:
         self.output_dir = Path(output_dir)
         self.path = self.output_dir / CACHE_FILENAME
         self._entries: dict[str, CachedSession] = {}
+        self.clip_events: dict[str, list[tuple[float, str]]] = {}
         self.load()
 
     def load(self) -> None:
@@ -47,6 +68,7 @@ class SessionCache:
             self._entries.clear()
             if not isinstance(raw, dict):
                 return
+            self.clip_events = _read_clip_events(raw.pop(_CLIP_EVENTS, None))
             for sid, val in raw.items():
                 if isinstance(val, int) and not isinstance(val, bool):
                     # Migrate legacy {session_id: last_chunk_num} format cleanly
@@ -57,7 +79,7 @@ class SessionCache:
                         events = [
                             {"time_sec": event["time_sec"], "kind": event["kind"]}
                             for event in (raw_events if isinstance(raw_events, list) else [])
-                            if isinstance(event, dict) and "time_sec" in event and "kind" in event
+                            if isinstance(event, dict) and isinstance(event.get("time_sec"), (int, float)) and "kind" in event
                         ]
                         raw_files = val.get("clip_files", [])
                         self._entries[str(sid)] = CachedSession(
@@ -72,11 +94,28 @@ class SessionCache:
                         )
                     except (TypeError, ValueError):
                         continue
+            for entry in self._entries.values():
+                self._find_events_of_old_clips(entry)
+
+    def _find_events_of_old_clips(self, entry: CachedSession) -> None:
+        """Versions up to 0.1.1 kept only the event times of the whole recording, counted like the names of its clips."""
+        if all(file in self.clip_events for file in entry.clip_files):
+            return
+        clips = [(info.name_sec // CHUNK_SEC * CHUNK_SEC, file, info.counts)
+                 for file in entry.clip_files if (info := parse_clip_name(file.rsplit("/", 1)[-1]))]
+        clips.sort(key=lambda clip: clip[0])
+        for i, (start, file, counts) in enumerate(clips):
+            end = clips[i + 1][0] if i + 1 < len(clips) else float("inf")
+            marks = [(ev["time_sec"] - start, ev["kind"]) for ev in entry.events if start <= ev["time_sec"] < end]
+            if file not in self.clip_events and Counter(kind for _, kind in marks) == counts:  # else better none than wrong
+                self.clip_events[file] = marks
 
     def save(self) -> None:
         with _CACHE_LOCK:
             self.output_dir.mkdir(parents=True, exist_ok=True)
-            payload = {sid: asdict(entry) for sid, entry in sorted(self._entries.items())}
+            payload: dict = {sid: asdict(entry) for sid, entry in sorted(self._entries.items())}
+            if self.clip_events:
+                payload[_CLIP_EVENTS] = self.clip_events
             write_text_atomic(self.path, json.dumps(payload, indent=2))
 
     def get(self, session_id: str) -> CachedSession | None:
@@ -124,7 +163,7 @@ class SessionCache:
                 out_root = self.output_dir.resolve()
             except OSError:
                 out_root = self.output_dir
-            for p in clip_paths:
+            for win, p in zip(windows, clip_paths):
                 if p is None:
                     continue
                 try:
@@ -133,6 +172,7 @@ class SessionCache:
                     rel = p.name
                 if rel not in files:
                     files.append(rel)
+                self.clip_events[rel] = win.marks
 
             self._entries[session.session_id] = CachedSession(
                 session_id=session.session_id,
@@ -154,10 +194,48 @@ class SessionCache:
                 self.save()
 
     def clear(self) -> None:
+        """Forget which recordings were scanned."""
         with _CACHE_LOCK:
+            self.load()
             self._entries.clear()
-            if self.path.exists():
-                try:
-                    self.path.unlink()
-                except OSError:
-                    pass
+            self.save()
+
+    def take_over(self, other_dir: Path) -> None:
+        """Learn from another clips folder what was scanned already, so that it is not scanned again for this one."""
+        other = SessionCache(other_dir)
+        with _CACHE_LOCK:
+            self.load()
+            for sid, entry in other._entries.items():
+                if entry.last_chunk_num > self.last_chunk(sid):
+                    self._entries[sid] = entry
+            self.clip_events = other.clip_events | self.clip_events
+            self.save()
+
+
+class StarredClips:
+    """The clips that the player marked with a star, as in clip_files. The list is in the clips folder and moves with it."""
+
+    def __init__(self, output_dir: Path) -> None:
+        self.path = Path(output_dir) / STARS_FILENAME
+        self._files: set[str] = set()
+        try:
+            self._files = self._read()
+        except OSError as exc:
+            logger.warning("Could not read the starred clips: %s", exc)
+
+    def _read(self) -> set[str]:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return set()
+        return {file for file in raw if isinstance(file, str)} if isinstance(raw, list) else set()
+
+    def __contains__(self, file: str) -> bool:
+        return file in self._files
+
+    def set_starred(self, file: str, starred: bool) -> None:
+        """Raises OSError if the list cannot be read or written. Nothing is changed then."""
+        files = self._read()  # not from memory: if the first reading failed, this would throw all stars away
+        files = files | {file} if starred else files - {file}
+        write_text_atomic(self.path, json.dumps(sorted(files), indent=1))
+        self._files = files

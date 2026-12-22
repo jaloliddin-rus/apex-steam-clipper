@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import sys
 
+# numpy needs only one thread here, and each further one reserves memory. This must be set before numpy is loaded.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 # Force Qt 6's bundled FFmpeg multimedia backend BEFORE QApplication so HEVC clips play natively
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
