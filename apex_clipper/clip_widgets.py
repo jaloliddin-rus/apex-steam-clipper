@@ -1,0 +1,275 @@
+"""The list of the Clips page: a card for every clip."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from functools import cached_property
+import math
+from pathlib import Path
+import re
+
+from PySide6.QtCore import QEvent, QMargins, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImageReader,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPixmapCache,
+    QPolygonF,
+    QTextLayout,
+    QTextOption,
+)
+from PySide6.QtWidgets import (
+    QListWidget,
+    QListWidgetItem,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QWidget,
+)
+
+from apex_clipper.clip_info import ClipInfo, parse_clip_name, when_text
+
+# Both themes: rules that gui.py adds to its style sheets, and the colors of what is painted here.
+DARK_RULES = """
+QPushButton#ClipFilter {
+    padding: 5px 10px;
+}
+QPushButton#ClipFilter:checked {
+    background-color: #46536b;
+    border-color: #8a9bb5;
+    color: #ffffff;
+}
+"""
+LIGHT_RULES = """
+QPushButton#ClipFilter {
+    padding: 5px 10px;
+}
+QPushButton#ClipFilter:checked {
+    background-color: #475569;
+    border-color: #475569;
+    color: #ffffff;
+}
+"""
+_DARK = {
+    "muted": "#a3b0c4", "gold": "#fbbf24", "star edge": "#fbbf24", "tag": "#2b2212", "tag edge": "#f59e0b", "tag text": "#fcd34d",
+}
+_LIGHT = {
+    "muted": "#526071", "gold": "#fbbf24", "star edge": "#a16207", "tag": "#fef6e4", "tag edge": "#d97706", "tag text": "#92400e",
+}
+
+_PICTURE = QSize(128, 72)
+_CARD_EDGE = QMargins(11, 12, 11, 12)  # margin, border and padding of QListWidget::item in the style sheets
+_STAR_SIZE = 28  # the part of a card that reacts to a click on the star
+_LTR = Qt.LayoutDirection.LeftToRight
+
+
+def _colors(widget: QWidget) -> dict[str, str]:
+    return _DARK if widget.palette().text().color().lightness() > 127 else _LIGHT
+
+
+def clock_text(sec: float) -> str:
+    """For example: 0:44"""
+    return f"{int(sec) // 60}:{int(sec) % 60:02d}"
+
+
+@dataclass(frozen=True)
+class Clip:
+    path: Path
+    size: int
+    mtime: float
+    session: str  # name of its folder in the clips folder, empty if it is directly in the clips folder
+
+    @cached_property
+    def info(self) -> ClipInfo | None:
+        return parse_clip_name(self.path.name)
+
+    @cached_property
+    def start(self) -> datetime:
+        """When it was played. For a file that the app did not name: the time of the file."""
+        return (self.info and self.info.start) or datetime.fromtimestamp(self.mtime)
+
+    @property
+    def title(self) -> str:
+        return self.info.title if self.info else self.path.stem
+
+    @property
+    def when(self) -> str:
+        return when_text(self.start)
+
+
+class ClipItem(QListWidgetItem):
+    """A clip in the list, with what is painted on its card. The list is sorted by order."""
+
+    def set_facts(self, clip: Clip, *, order: tuple, picture: str, length_sec: float, silent: bool, starred: bool) -> None:
+        self.clip, self.order, self.picture, self.silent, self.starred = clip, order, picture, silent, starred
+        self.length = clock_text(length_sec) if length_sec else ""
+        self.setData(Qt.ItemDataRole.UserRole, str(clip.path))
+        facts = (clip.title, clip.when, self.length, "No sound" if silent else "", "Starred" if starred else "")
+        self.setText(", ".join(fact for fact in facts if fact))  # for screen readers
+        self.setToolTip(f"{clip.path.name}\n{clip.size / (1024 * 1024):.1f} MB")
+        if self.listWidget() is not None:
+            self.listWidget().viewport().update()
+
+    def __lt__(self, other: ClipItem) -> bool:
+        return self.order < other.order
+
+
+def _card_picture(path: str, pixel_ratio: float) -> QPixmap:
+    """The picture in the size of the card. The files are much larger, so they are never kept as they are."""
+    key = f"{path}@{pixel_ratio}"
+    pixmap = QPixmapCache.find(key)
+    if pixmap is None:
+        reader = QImageReader(path)
+        reader.setScaledSize(reader.size().scaled(_PICTURE * pixel_ratio, Qt.AspectRatioMode.KeepAspectRatio))
+        pixmap = QPixmap.fromImageReader(reader)
+        pixmap.setDevicePixelRatio(pixel_ratio)
+        QPixmapCache.insert(key, pixmap)
+    return pixmap
+
+
+def _star_shape(center: QPointF, radius: float) -> QPolygonF:
+    star = QPolygonF()
+    for i in range(10):  # the five tips, and the five corners between them
+        r, angle = radius * (0.45 if i % 2 else 1.0), i * math.pi / 5
+        star.append(center + QPointF(r * math.sin(angle), -r * math.cos(angle)))
+    return star
+
+
+class _CardPainter(QStyledItemDelegate):
+    def sizeHint(self, _option, _index) -> QSize:
+        return _PICTURE.grownBy(_CARD_EDGE)  # the list makes it as wide as itself
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        view: ClipList = option.widget
+        item: ClipItem = view.item(index.row())
+        colors = _colors(view)
+        frame = QStyleOptionViewItem(option)
+        self.initStyleOption(frame, index)
+        frame.text = ""
+        view.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, frame, painter, view)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        card = option.rect.marginsRemoved(_CARD_EDGE)
+        box = QRect(card.topLeft(), _PICTURE)
+        star = view.star_rect(option.rect)
+        words = QRect(QPoint(box.right() + 11, card.top()), QPoint(star.left() - 1, box.bottom()))
+
+        painter.fillRect(box, QColor("#090a0d"))
+        if item.picture:
+            picture = _card_picture(item.picture, painter.device().devicePixelRatioF())
+            size = picture.deviceIndependentSize().toSize()
+            painter.drawPixmap(QStyle.alignedRect(_LTR, Qt.AlignmentFlag.AlignCenter, size, box), picture)
+
+        font = QFont(view.font())
+        font.setPixelSize(11)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        if item.length:
+            corner = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom
+            self._draw_tag(painter, box.adjusted(0, 0, -3, -3), corner, item.length, "#ffffff", QColor(0, 0, 0, 200))
+        if item.silent:
+            corner = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom
+            self._draw_tag(painter, words, corner, "No sound", colors["tag text"], QColor(colors["tag"]), colors["tag edge"])
+
+        painter.setPen(QPen(QColor(colors["star edge"] if item.starred else colors["muted"]), 1.3))
+        painter.setBrush(QColor(colors["gold"]) if item.starred else Qt.BrushStyle.NoBrush)
+        painter.drawPolygon(_star_shape(QRectF(star).center(), 8.5))
+
+        font.setPixelSize(13)
+        font.setWeight(QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.setPen(view.palette().text().color())
+        y = words.top() - 2
+        for line in self._two_lines(item.clip.title, font, words.width()):
+            y += painter.fontMetrics().height()
+            painter.drawText(words.left(), y - painter.fontMetrics().descent(), line)
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(QColor(colors["muted"]))
+        painter.drawText(words.left(), y + painter.fontMetrics().height(), item.clip.when)
+        painter.restore()
+
+    @staticmethod
+    def _two_lines(text: str, font: QFont, width: int) -> list[str]:
+        """Break it into at most two lines, and cut the second one with ... if there is more."""
+        text = re.sub(r"(\d) ", "\\1\u00a0", text)  # a number stays with its word
+        layout = QTextLayout(text, font)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        line = layout.createLine()
+        line.setLineWidth(width)
+        layout.endLayout()
+        first, rest = text[: line.textLength()], text[line.textLength() :]
+        return [first, QFontMetrics(font).elidedText(rest, Qt.TextElideMode.ElideRight, width)] if rest else [first]
+
+    @staticmethod
+    def _draw_tag(
+        painter: QPainter, area: QRect, corner: Qt.AlignmentFlag, text: str, color: str, back: QColor, edge: str = "transparent"
+    ) -> None:
+        rect = QStyle.alignedRect(_LTR, corner, QSize(painter.fontMetrics().horizontalAdvance(text) + 10, 16), area)
+        painter.setPen(QColor(edge))
+        painter.setBrush(back)
+        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        painter.setPen(QColor(color))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+
+class ClipList(QListWidget):
+    """The clips as cards. A click on a star changes only the star: the clip is not selected and does not play."""
+
+    star_clicked = Signal(QListWidgetItem)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setItemDelegate(_CardPainter(self))
+        self.setUniformItemSizes(True)
+        self.setSpacing(2)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(_PICTURE.height() // 2)  # the mouse wheel moves about one card
+        self._pressed_star: QListWidgetItem | None = None
+
+    def put_in_place(self, item: ClipItem) -> None:
+        """Sort a clip in. The cards on the screen do not move, but at the top of the list new clips show up."""
+        card = self.itemAt(20, 5) or self.itemAt(20, 10)  # one of the two may be in the gap between two cards
+        if card is item:
+            card = self.item(self.row(card) + 1)
+        before = self.visualItemRect(card).y() if card is not None else 0
+        self.sortItems()
+        bar = self.verticalScrollBar()
+        if card is not None and bar.value() > 0:
+            bar.setValue(bar.value() + self.visualItemRect(card).y() - before)
+
+    @staticmethod
+    def star_rect(card: QRect) -> QRect:
+        """The star is in the middle of this."""
+        card = card.marginsRemoved(_CARD_EDGE)
+        return QRect(card.right() + 6 - _STAR_SIZE, card.top() - 6, _STAR_SIZE, _STAR_SIZE)
+
+    def _star_at(self, pos: QPoint) -> QListWidgetItem | None:
+        item = self.itemAt(pos)
+        return item if item is not None and self.star_rect(self.visualItemRect(item)).contains(pos) else None
+
+    def viewportEvent(self, event: QEvent) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            self._pressed_star = (
+                self._star_at(event.position().toPoint()) if event.button() == Qt.MouseButton.LeftButton else None
+            )
+            if self._pressed_star is not None:
+                return True
+        elif kind in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease) and self._pressed_star is not None:
+            if kind == QEvent.Type.MouseButtonRelease:
+                pressed, self._pressed_star = self._pressed_star, None
+                if self._star_at(event.position().toPoint()) is pressed:
+                    self.star_clicked.emit(pressed)
+            return True
+        return super().viewportEvent(event)

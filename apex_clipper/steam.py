@@ -1590,7 +1590,7 @@ def probe_no_sound(mp4_path: Path) -> bool:
 
 
 def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) -> Path | None:
-    """Extract a 320px-wide JPEG thumbnail for the clip gallery and cache it at thumb_path."""
+    """Save one picture of the clip as a JPEG file, 1280 px wide or as wide as the video if that is less."""
     mp4_path = Path(mp4_path)
     thumb_path = Path(thumb_path)
     if is_reparse_point(thumb_path.parent) or is_reparse_point(thumb_path):
@@ -1613,7 +1613,7 @@ def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) 
             ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
             "-protocol_whitelist", "file",
             "-ss", f"{t:.2f}", "-i", str(resolved_mp4),
-            "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4",
+            "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "4",
             "-f", "mjpeg",
             str(tmp_thumb),
         ]

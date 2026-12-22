@@ -271,13 +271,7 @@ class AuditRegressionTests(unittest.TestCase):
             save_config(loaded, cfg_file)
             self.assertTrue(load_config(cfg_file).auto_watch_paused)
 
-    def test_gui_rolling_tag_regex_setup_guide_preserves_custom_and_light_qss(self) -> None:
-        # Rolling-buffer _c00123_ filenames must match _TAG_RE
-        m = gui_mod._TAG_RE.match("apex_20261217_120000_c00123_01m15s_2knocks_1elim")
-        self.assertIsNotNone(m)
-        assert m is not None
-        self.assertEqual(m.group(4), "2knocks_1elim")
-
+    def test_gui_setup_guide_preserves_custom_and_light_qss(self) -> None:
         # Light stylesheet must include checkmark icon & :disabled rules
         self.assertIn("check_white.png", gui_mod.LIGHT_STYLESHEET)
         self.assertIn("QCheckBox:disabled", gui_mod.LIGHT_STYLESHEET)
