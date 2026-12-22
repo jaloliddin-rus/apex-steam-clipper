@@ -2,7 +2,7 @@
 
 A **100% local, offline Windows desktop app** (`ApexClipper.exe`) that watches your **Steam Game Recording** folder for **Apex Legends** and automatically saves lossless MP4 highlight clips whenever you get a **Knock**, **Re-Knock**, **Elimination**, **Squad Wipe**, or **Assist**.
 
-**Set it once, then never click anything again.** Leave Apex Clipper running in the system tray (or turn on **Start automatically with Windows**), play Apex normally, and your highlights are clipped automatically after your game closes — no hotkeys, no accounts, no cloud uploads, and zero impact on your in-game FPS.
+**Set it once, then never click anything again.** Leave Apex Clipper running in the system tray (or turn on **Start automatically with Windows**), play Apex normally, and your highlights are clipped automatically after your game closes — no hotkeys, no accounts, no cloud uploads, and no scanning while you play.
 
 ---
 
@@ -10,44 +10,44 @@ A **100% local, offline Windows desktop app** (`ApexClipper.exe`) that watches y
 
 https://github.com/user-attachments/assets/fc33b7e6-f4ac-4337-9b9d-0adde30d9db9
 
-*2-minute 1080p60 walkthrough with voiceover — covers guided setup, zero-click hands-free Auto-Watch, manual session scanning, lossless highlight playback, Dark/Light themes, and safe Steam Game Recording configuration.*
+*2-minute 1080p60 walkthrough with voiceover, made with version 0.1.0 (some buttons look different now) — covers guided setup, zero-click hands-free Auto-Watch, manual session scanning, lossless highlight playback, Dark/Light themes, and safe Steam Game Recording configuration.*
 
 ---
 
 ## Highlights
 
-- **Truly Hands-Free (Zero Clicks Required):** As long as Apex Clipper is open (or running quietly in the Windows system tray with **Start automatically with Windows**), you never need to press a clip hotkey or click a button. Auto-Watch detects finished Apex Legends recordings, exports your highlight MP4s, and pops up a Windows notification automatically. *(Manual one-click scanning is also available anytime in the **Sessions** tab.)*
+- **Truly Hands-Free (Zero Clicks Required):** As long as Apex Clipper is open (or running quietly in the Windows system tray with **Start automatically with Windows**), you never need to press a clip hotkey or click a button. Auto-Watch detects finished Apex Legends recordings, exports your highlight MP4s, and pops up a Windows notification automatically. *(To start at once, click **Scan now** at the top.)*
 
 - **100% Local & Offline:** Zero accounts, zero analytics, zero crash-upload telemetry, ONNX Runtime telemetry explicitly disabled, and zero outbound network connections.
-- **0% In-Game FPS Impact:** Auto-Watch waits **3 minutes (180 seconds)** with no active Steam recordings across *all* games before scanning. If you launch Apex or any other game mid-scan, it pauses immediately and finishes later.
+- **Scans Only When You Are Not Playing:** Auto-Watch waits until *no* game has been recorded for **3 minutes (180 seconds)** before it scans. If a game starts recording during a scan, the scan stops within about 10 seconds, and Auto-Watch goes on after the game. While you play, the app only looks at the names, dates and sizes of Steam's recording files and at Windows' sound output. Steam's own recording can cost a few FPS; **GPU Hardware Encoding** keeps that small.
 - **Zero Anti-Cheat Risk:** Never touches Apex Legends (`r5apex.exe`), its memory, hooks, overlays, or your display. It only uses Steam's saved recording files and, for the sound check, Windows' own sound output.
 - **Lossless MP4 Highlight Clips:** Detects your **Knocks**, **Re-Knocks**, **Eliminations**, **Squad Wipes**, and **Assists** (knocks you see while spectating a teammate are left out) and copies the matching video and audio streams directly into clean `.mp4` files with no re-encoding quality loss.
 - **Smart No-Overlap Fight Merging:** Consecutive knocks, eliminations, wipes, and assists within **25 seconds** (or whose clip windows overlap) merge automatically into one continuous clip (default: **15s before** the first event to **8s after** the last).
 - **Saves As It Goes:** Finished fights are saved about every 10 minutes of footage during a scan. If you start a new game in the middle, those clips are kept and the rest is scanned later.
 - **Sound Check Before You Play:** Windows can give the sound of some USB headphones a wrong time. Steam then records silence although you hear the game. Apex Clipper looks for this between games and repairs it by itself. The button at the top shows **Sound OK** or **No sound**. If the repair fails, you get an alarm and a window with the steps. Three beeps during a game mean that Steam records it without sound. You also get a Windows notification then, but no window opens while Steam is recording.
 - **Problem Warnings:** While Auto-Watch is on, it also tells you when Steam has recorded 2 minutes of silence, and when Steam deleted footage before it could be scanned.
-- **Persistent Scan Cache:** Remembers scanned sessions and chunk progress so finished recordings are never scanned twice unless you check **Force re-scan cached** or click **Clear Cache**.
+- **Scan History:** Remembers what was scanned, so nothing is scanned twice unless you tick **Scan again** or click **Forget scan history**. If a repeated scan saves a fight again under another name, the older clip goes to the Recycle Bin as soon as everything that happens in it is in the new clips. Its star is kept. An older clip stays if the new scan missed something in it, if Steam has deleted the start of the fight, if it is open in a player, or if you renamed the file.
 - **Opt-In Local Hardware Auto-Tuning:** Off by default. If you allow it, the app checks your GPU, CPU threads, RAM, display, and free disk space **in memory only** (never saved to files or sent anywhere) to suggest optimal decode and Steam recording defaults.
-- **Built-In HEVC / H.264 Clip Player:** Browse clip thumbnails, play both H.264 and H.265/HEVC clips natively (`Space` to play/pause, `Left`/`Right` to seek 5s, click-to-seek, remembered volume/mute), reveal in Explorer, or send to the Recycle Bin.
+- **Clips Page with Player:** Every clip is a card with a picture, its length, a title such as *Squad wipe + 2 knocks*, and the time you played it. Sort by **Newest**, **Best** (squad wipe 4 points, knock 3, elimination and assist 1) or **Longest**. Show only wipes, clips with 2 or more knocks, or your starred clips. Marks on the seek bar show where each knock, elimination, wipe (gold diamond) and assist happens. Plays H.264 and H.265/HEVC: click or drag the seek bar, `Space` to play or pause, `Left`/`Right` to jump 5 seconds, `Delete` to move the clip to the Recycle Bin.
 - **Light & Dark Themes:** Switch themes anytime from the header bar; your preference is saved automatically.
-- **Safe Steam Game Recording Controls:** View and configure Steam's recording mode, length, quality, resolution, FPS, GPU hardware encoding, **H.265 / H.264** codec, audio source, microphone, and folder right inside the app. Edits stay strictly locked until Steam completely exits and releases `localconfig.vdf`, and an automatic timestamped backup of these settings (up to 10 per account) is saved before every write.
+- **Safe Steam Game Recording Controls:** View and configure Steam's recording mode, length, quality, resolution, FPS, GPU hardware encoding, **H.265 / H.264** codec, audio source, microphone, and folder right inside the app. Edits stay strictly locked until Steam completely exits and releases `localconfig.vdf`. Only the values you changed are written, and an automatic timestamped backup of these settings (up to 10 per account) is saved before every write.
 
 ---
 
 ## Screenshots
 
 ### Clips Tab & Built-In Player
-Browse exported highlight clips with automatic event tags, thumbnails, and native H.264/HEVC playback.
+Your highlights as cards with title, time and length. Sort and filter them, give the best ones a star, and jump to the action with the marks on the seek bar. (The pictures show drawn sample clips.)
 
 ![Clips tab with built-in player](docs/screenshots/clips-tab.png)
 
-### Sessions Tab & Persistent Cache
-Pick individual Apex Legends background or manual recordings to scan, track cache status (`Unscanned`, `New chunks`, `Cached`), or clean up old recording folders safely via the Recycle Bin.
+### Sessions Tab
+See which Apex Legends recordings are scanned (`Not scanned`, `Partly scanned`, `Scanned, 12 clips`), scan single ones again, scan clips that you saved in Steam, or move old recordings to the Recycle Bin.
 
-![Sessions tab with scan cache status](docs/screenshots/sessions-tab.png)
+![Sessions tab with the state of each recording](docs/screenshots/sessions-tab.png)
 
 ### Settings & Safe Steam Game Recording Card
-Tune clip timing, scan speed (`Accurate` vs. `Turbo`), and Steam Game Recording settings — including H.265/H.264 and audio source — with live Steam-exit safety checks.
+Tune clip timing, scan speed (`Accurate` vs. `Turbo`), and Steam Game Recording settings, including the audio source and H.265/H.264. **Apply** unlocks by itself once Steam is closed and you have changed something.
 
 ![Settings tab and Steam Game Recording card](docs/screenshots/settings-tab.png)
 
@@ -89,8 +89,11 @@ No Python installation is required for the standalone Windows download.
    - **Why the length matters:** Steam deletes the oldest footage when the limit is full, and all your Apex sessions share that limit. Footage that Steam deleted before a scan cannot be clipped.
    - **Missing sound:** Before you start Apex, check that Apex Clipper shows **Sound OK**. If you hear three beeps during a game, close it, wait for **Sound OK** and start it again. If it stays at **No sound**, unplug your headphones from the PC (the USB plug, adapter or stick), wait 5 seconds and plug them in again. If that does not help, restart the PC. Restarting Steam or the game does not help before you see **Sound OK**.
 
-7. **Play Apex Legends (hands-free):**
-   Leave Apex Clipper open (or enable **Start automatically with Windows** in **Settings** so it launches quietly in the Windows system tray near the clock before you play). You never have to press a hotkey or click anything — three minutes after your game closes, Auto-Watch scans your new Apex session automatically, exports your lossless highlight clips, and pops up a Windows notification when they are ready.
+7. **Set Apex Legends to English:**
+   The app reads the English words on the screen, such as `KNOCKED DOWN`, `ELIMINATED` and `SQUAD WIPE`. With another game language it finds no highlights.
+
+8. **Play Apex Legends (hands-free):**
+   Leave Apex Clipper open (or enable **Start automatically with Windows** in **Settings** so it launches quietly in the Windows system tray near the clock before you play). You never have to press a hotkey or click anything — three minutes after your game closes, Auto-Watch scans your new Apex session automatically, exports your lossless highlight clips, and pops up a Windows notification when they are ready. To start at once, click **Scan now**.
 
 ---
 
@@ -101,8 +104,8 @@ No Python installation is required for the standalone Windows download.
 - **Sound check:** Between games, when a recording starts, and when Steam records silence, the app plays a moment of silence on your sound output and compares Windows' time stamps with the PC's clock. It also asks Windows whether a program uses the sound or fills the screen, and reads Steam's note in the same Registry key whether Apex is open. It never listens to, saves or sends any sound, and it does not save the name of your headphones.
 - **Opt-in local hardware check:** On first launch (and anytime in **Settings**), the app asks your permission before checking your GPU, CPU threads, RAM, screen resolution, and free disk space.
   - **If off (default):** No hardware probing runs; standard safe defaults are used out of the box.
-  - **If allowed:** Hardware specs are checked **locally in memory only** and are **never saved** to `config.json`, cache files, or logs.
-- **Safe local Steam config edits:** Edits to `localconfig.vdf` are blocked until Steam completely exits and releases the file. A timestamped backup of the recording settings is saved in `%APPDATA%\ApexClipper\steam_backups\` (capped at 10 per account) before any write, and only the `GameRecording` and `GameStream` sections are updated.
+  - **If allowed:** Hardware specs are checked **locally in memory only** and are **never saved** to `config.json`, any other file, or logs.
+- **Safe local Steam config edits:** Edits to `localconfig.vdf` are blocked until Steam completely exits and releases the file. A timestamped backup of the recording settings is saved in `%APPDATA%\ApexClipper\steam_backups\` (capped at 10 per account) before any write, and only the values that you changed in the `GameRecording` and `GameStream` sections are written. Everything else in the file stays as it is.
 - **Local files created on your PC:**
   - `%APPDATA%\ApexClipper\config.json` — app settings
   - `%APPDATA%\ApexClipper\apex_clipper.lock` — single-instance lock
@@ -110,7 +113,12 @@ No Python installation is required for the standalone Windows download.
   - `%APPDATA%\ApexClipper\steam_backups\` — automatic backups, made before the app changes Steam's recording settings:
     - `recording_settings_*` holds only the recording settings. It can show folder paths, which may include your Windows user name. **Never copy it over `localconfig.vdf`:** that would wipe your other Steam settings. To undo a change, close Steam, then replace the `GameRecording` and `GameStream` sections in `localconfig.vdf` with the ones from the backup. If the backup has no such section, remove it from `localconfig.vdf`.
     - `localconfig_*` comes from version 0.1.1 or older. **Private, do not share:** it is a full copy of Steam's settings file, including Steam authorization data and friends' names. You can delete these files. The app does not delete them for you.
-  - Inside your Exported Clips folder: per-session subfolders (for example, `2026-12-17_14-30-12/`) containing exported `.mp4` clips, plus `.thumbs/` preview images, `durations.json` and `no_sound.json`, and `.clipper_state.json` in the main folder (stores only chunk progress and event timestamps/types — never opponent gamer tags)
+  - Inside your Exported Clips folder:
+    - one subfolder per recording (for example, `2026-12-17_14-30-12/`) with the exported `.mp4` clips. **The names of these folders and files hold the time in UTC**, as in Steam's own folder names. The app shows your local time.
+    - `.clipper_state.json` — what was scanned, and when which kind of event happens in each clip (never the names of other players)
+    - `starred_clips.json` — the clips you gave a star
+    - `.thumbs/` — a preview picture of each clip (about 150 KB each), `durations.json` and `no_sound.json`
+    - If you choose another clips folder in **Settings**, the scan history is copied there, so nothing is scanned twice. Your clips and stars stay in the old folder.
   - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
 
 ---
