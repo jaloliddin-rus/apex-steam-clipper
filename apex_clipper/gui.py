@@ -3739,12 +3739,14 @@ class MainWindow(QMainWindow):
             starred=key in self._stars,
         )
 
-    def _select_clip(self, item: QListWidgetItem) -> None:
+    def _select_clip(self, item: QListWidgetItem, *, scroll: bool = True) -> None:
         """Without playing it."""
         self._suppress_autoplay = True
+        self.clip_list.setAutoScroll(scroll)
         try:
             self.clip_list.setCurrentItem(item)
         finally:
+            self.clip_list.setAutoScroll(True)
             self._suppress_autoplay = False
 
     def _show_clip_count(self) -> None:
@@ -3804,11 +3806,9 @@ class MainWindow(QMainWindow):
         item = self._clip_items.pop(str(path), None)
         if item is not None:
             self._suppress_autoplay = True
-            self.clip_list.setAutoScroll(False)  # the next card takes the place of this one
             try:
-                self.clip_list.takeItem(self.clip_list.row(item))
+                self.clip_list.take_out(item)
             finally:
-                self.clip_list.setAutoScroll(True)
                 self._suppress_autoplay = False
         session = self._active_clip_session_filter()
         if self._rebuild_clip_session_filter() != session or not self._clip_items:
@@ -5090,7 +5090,7 @@ class MainWindow(QMainWindow):
             if clip.path == folder / new_key:
                 self._show_new_clip(clip)
         if self._current_clip in [folder / key for key in old_keys] and str(folder / new_key) in self._clip_items:
-            self._select_clip(self._clip_items[str(folder / new_key)])
+            self._select_clip(self._clip_items[str(folder / new_key)], scroll=False)
         for key in old_keys:
             self._take_out_clip(folder / key)
 

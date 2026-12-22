@@ -908,6 +908,37 @@ class ReplacedCopiesTests(PageTestCase):
         self.assertIn(f"lost its star: 2 knocks, {when}.", win.lbl_notice.text())
         self.warning.assert_not_called()  # no window, there may be a game on the screen
 
+    def test_cards_on_the_screen_stay_where_they_are(self):
+        self.spy(QFile, "moveToTrash", side_effect=lambda path: Path(path).unlink() or True)
+        clips = self.many(30)[::-1]  # as in the list
+        win = self.window()
+        bar = win.clip_list.verticalScrollBar()
+
+        def on_screen():
+            view = win.clip_list.viewport().rect()
+            rects = {path: self.rect(win, path) for path in win._clip_items}
+            return {path: rect.y() for path, rect in rects.items() if view.intersects(rect)}
+
+        def replace(old, *, selected):
+            win._select_clip(self.item(win, old if selected else clips[-1]), scroll=False)
+            before = on_screen()
+            self.old, self.new = old, old.with_name(old.name.replace("00s_knock", "02s_2knocks"))
+            self.scan(win)
+            self.assertEqual(on_screen(), {str(self.new) if path == str(old) else path: y for path, y in before.items()})
+            self.assertEqual(win._current_clip, self.new if selected else clips[-1])
+
+        for number, value in enumerate((bar.maximum() - 612, bar.maximum() - 50, bar.maximum())):
+            bar.setValue(value)
+            replace(clips[number], selected=False)  # far above
+            replace(clips[number + 5], selected=True)
+            replace(Path(win.clip_list.itemAt(20, 10).data(PATH)), selected=True)  # only a part of it is on the screen
+        before = on_screen()
+        for clip, following in ((clips[9], clips[10]), (win.clip_list.item(0).clip.path, win.clip_list.item(1).clip.path)):
+            win._select_clip(self.item(win, clip), scroll=False)
+            win.btn_delete.click()
+            self.assertEqual((win._current_clip, on_screen()), (following, before))
+        QTest.keyClick(win.clip_list, Qt.Key.Key_Down)  # but the arrow keys do scroll
+        self.assertIn(str(win._current_clip), on_screen())
 
     def test_other_selection_and_missing_star_stay_as_they_are(self):
         win = self.window()

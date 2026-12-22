@@ -7,6 +7,7 @@ from functools import cached_property
 import math
 from pathlib import Path
 import re
+from typing import Callable
 
 from PySide6.QtCore import QEvent, QMargins, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -245,15 +246,23 @@ class ClipList(QListWidget):
         self._pressed_star: QListWidgetItem | None = None
 
     def put_in_place(self, item: ClipItem) -> None:
-        """Sort a clip in. The cards on the screen do not move, but at the top of the list new clips show up."""
+        """Sort a clip in. At the top of the list new clips show up."""
+        self._keep_view(item, self.sortItems)
+
+    def take_out(self, item: ClipItem) -> None:
+        self._keep_view(item, lambda: self.takeItem(self.row(item)))
+
+    def _keep_view(self, item: ClipItem, change: Callable[[], object]) -> None:
+        """Move a card or take it out. The other cards on the screen stay where they are."""
         card = self.itemAt(20, 5) or self.itemAt(20, 10)  # one of the two may be in the gap between two cards
         if card is item:
             card = self.item(self.row(card) + 1)
         before = self.visualItemRect(card).y() if card is not None else 0
-        self.sortItems()
+        change()
         bar = self.verticalScrollBar()
         if card is not None and bar.value() > 0:
-            bar.setValue(bar.value() + self.visualItemRect(card).y() - before)
+            moved = self.visualItemRect(card).y() - before  # at the end of the list this changes the value of the bar
+            bar.setValue(bar.value() + moved)
 
     @staticmethod
     def star_rect(card: QRect) -> QRect:
