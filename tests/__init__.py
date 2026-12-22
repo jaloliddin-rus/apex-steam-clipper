@@ -32,4 +32,5 @@ def _no_real_sound(*args, **kwargs):
 real_play_alarm = sound.play_alarm
 for _name in ("output_state", "clock_error", "play_silence", "play_alarm"):
     setattr(sound, _name, _no_real_sound)
+sound.screen_is_free = lambda: True  # whatever is on the real screen
 config._default_videos_dir = lambda: Path(_folder.name) / "Videos"

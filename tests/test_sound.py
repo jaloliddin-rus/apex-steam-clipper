@@ -51,6 +51,7 @@ class SoundWatcherTests(unittest.TestCase):
         self.output = FakeOutput()
         use(self, self.output)
         self.game_open = self.enterContext(patch.object(sound, "steam_game_is_open", return_value=False))
+        self.free = self.enterContext(patch.object(sound, "screen_is_free", return_value=True))
         self.watcher = sound.SoundWatcher(lambda: "")
         self.states: list[str] = []
         self.watcher.checked.connect(lambda state, _time: self.states.append(state))
@@ -106,6 +107,15 @@ class SoundWatcherTests(unittest.TestCase):
         with patch.object(sound, "play_silence", side_effect=OSError("a program does not let go of the format")) as repair:
             self.assertEqual([self.tick(now) for now in range(0, 60, 5)], ["bad"] * 12)
         repair.assert_called_once()
+
+    def test_no_repair_while_a_program_fills_the_screen_but_right_after_it(self) -> None:
+        self.output.error, self.free.return_value = WRONG, False
+        self.assertEqual([self.tick(now) for now in (0, 5, 70)], ["bad"] * 3)
+        self.watcher.check_now()
+        self.tick(75)
+        self.assertEqual(self.output.repairs, 0)
+        self.free.return_value = True
+        self.assertEqual(self.tick(80), "repaired")
 
     def test_repair_that_worked_gives_no_alarm_when_the_look_after_it_fails(self) -> None:
         self.output.error, self.game_open.return_value = WRONG, True

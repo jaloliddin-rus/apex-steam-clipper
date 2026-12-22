@@ -345,7 +345,10 @@ class SoundWatcher(QObject):
         self._output, self._used = output, in_use  # still in use: the fault can start when that ends, so look again
         if not self._clock_is_wrong():
             self._report("ok", now)
-        elif self._state in ("bad", "unknown") and not asked and now - self._repair_tried_at < _CHECK_SEC:
+        elif (
+            not screen_is_free()  # a repair interrupts the sound for a moment, so not during a film or a game
+            or self._state in ("bad", "unknown") and not asked and now - self._repair_tried_at < _CHECK_SEC
+        ):
             self._bad_output = output
             self._report("bad", now)
         else:
