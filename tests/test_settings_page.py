@@ -13,10 +13,10 @@ from unittest.mock import patch
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QAccessible, QFontDatabase
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLineEdit
-from PySide6.QtWidgets import QMessageBox, QPushButton, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLineEdit
+from PySide6.QtWidgets import QMessageBox, QPushButton, QToolButton, QWidget
 
 from apex_clipper import gui, steam_config as sc
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
@@ -698,6 +698,40 @@ class LookTests(SettingsPageCase):
                 win.btn_steam_advanced.setChecked(opened)
                 self.app.processEvents()
                 self.assertEqual(win.settings_scroll.horizontalScrollBar().maximum(), 0, (account, opened))
+
+
+class NamesAndTextsTests(SettingsPageCase):
+    def test_screen_readers_hear_what_every_field_and_button_belongs_to(self) -> None:
+        self.add_account()
+        page = self.window().settings_scroll.widget()
+
+        def heard(widget: QWidget, what: QAccessible.Text = QAccessible.Text.Name) -> str:
+            return QAccessible.queryAccessibleInterface(widget).text(what)
+
+        fields = [w for w in page.findChildren(QWidget) if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QCheckBox))
+                  and not isinstance(w.parent(), QAbstractSpinBox)]
+        own_text = ("Record Apex again", "Also update Apex Clipper")  # these two have no "?"
+        names = [heard(w) for w in fields if not heard(w).startswith(own_text)]
+        settings = {(heard(w).split(": ")[0], heard(w, QAccessible.Text.Description)) for w in fields if heard(w) in names}
+        self.assertEqual(settings, {(title, tip) for title, tip, _ in gui.SETTING_INFO.values()})
+        self.assertIn("Microphone Recording: Force Mono", names)
+
+        buttons = [heard(w) for w in page.findChildren(QToolButton) + page.findChildren(QPushButton)]
+        for name in ("Help: Fight Merge Gap", "Decrease: Fight Merge Gap", "Increase: Fight Merge Gap",
+                     "Browse: Exported Clips Folder", "Use Default: Steam Recordings Folder"):
+            self.assertIn(name, buttons)
+        self.assertFalse({"?", "−", "+", "Browse..."} & set(buttons))
+        guide = gui.FirstRunSetupDialog(str(self.recordings))
+        self.addCleanup(guide.close)
+        self.assertEqual(heard(guide.ed_folder), "Steam Recordings Folder")
+
+    def test_help_texts_use_plain_words_and_explain_the_utc_names(self) -> None:
+        text = gui.SETTING_INFO["output_dir"][2]
+        self.assertIn("UTC", text)
+        self.assertIn("local time", text)
+        self.assertIn("scan history", text)
+        for key, texts in gui.SETTING_INFO.items():
+            self.assertNotRegex(" ".join(texts).lower(), r"\bcache|chunk|idle cooldown", key)
 
 
 if __name__ == "__main__":

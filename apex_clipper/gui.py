@@ -1083,10 +1083,13 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     "output_dir": (
         "Exported Clips Folder",
         "Folder where Apex Clipper saves your finished MP4 highlight clips.",
-        "Where your extracted MP4 highlight clips and scan history cache are saved.\n\n"
-        "Each recording session gets its own subfolder (for example, 2026-12-17_14-30-12) inside this folder.\n\n"
+        "Where your MP4 highlight clips and the scan history are saved.\n\n"
+        "Each recording session gets its own subfolder (for example, 2026-12-17_14-30-12) inside this folder. "
+        "The names of these folders and of the clips hold UTC time (world time), like Steam's own names. "
+        "The app shows your local time.\n\n"
         "Defaults to <recordings folder>\\auto_clips (or Videos\\ApexClipper if recordings are inside Program Files).\n\n"
-        "Change this if you want your clips saved on a different drive.",
+        "Change this if you want your clips saved on a different drive. Clips that you already have stay in the old folder. "
+        "The scan history is copied from there (if the folder can be read), so that nothing is scanned a second time.",
     ),
     "speed_mode": (
         "Scan Speed Mode",
@@ -1107,7 +1110,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "decode_workers": (
         "Parallel Decode Workers",
-        "How many video chunks are decoded at the same time.",
+        "How many parts of a recording are decoded at the same time.",
         "Sets how many parts of a recording are decoded in parallel.\n\n"
         "Default: Auto — automatically picks 1, 2, or 4 workers based on your detected GPU, CPU threads, and RAM.\n\n"
         "Lower this to 1 or 2 if your PC feels sluggish during a scan. Higher values finish faster.",
@@ -1135,12 +1138,11 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Increase this to merge longer third-party fights into one clip.",
     ),
     "idle_sec": (
-        "Wait After Game Closes (Idle Cooldown)",
+        "Wait After Game Closes",
         "How long Auto-Watch waits after recording stops before scanning.",
-        "How many seconds Auto-Watch waits after Steam stops writing new recording chunks before "
-        "starting a background scan.\n\n"
+        "How many seconds Auto-Watch waits after Steam has stopped recording before it starts a background scan.\n\n"
         "Default: 180 seconds (3 minutes).\n\n"
-        "This prevents scanning during a quick game crash or restart so your FPS is never affected.",
+        "So a short break, a crash or a restart of the game does not start a scan.",
     ),
     "fps": (
         "Accurate Mode Sample Rate",
@@ -1275,7 +1277,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Privacy guarantee:\n"
         "- 100% local and offline — Apex Clipper is strictly a local clipping tool.\n"
         "- Zero data collection, zero analytics, zero network uploads.\n"
-        "- Your hardware details are NEVER saved to config files, caches, or logs.\n\n"
+        "- Your hardware details are NEVER saved to settings, scan history, or logs.\n\n"
         "If turned off, Apex Clipper checks none of this and uses safe standard defaults.",
     ),
 }
@@ -1540,6 +1542,7 @@ class FirstRunSetupDialog(QDialog):
         pick_row.setSpacing(8)
         start_dir = (initial_dir or "").strip() or default_recordings_dir()
         self.ed_folder = QLineEdit(start_dir)
+        self.ed_folder.setAccessibleName(SETTING_INFO["recordings_dir"][0])
         self.ed_folder.setPlaceholderText(r"e.g. D:\Recordings or C:\Program Files (x86)\Steam\userdata\<id>\gamerecordings")
         self.ed_folder.textChanged.connect(self._validate_now)
         self.btn_browse = QPushButton("Browse...")
@@ -2344,6 +2347,8 @@ class MainWindow(QMainWindow):
         btn.setObjectName("InfoBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(f"{tip} (Click for details)")
+        btn.setAccessibleName(f"Help: {title}")
+        btn.setAccessibleDescription(tip)
         btn.clicked.connect(lambda _checked=False, t=title, b=body: QMessageBox.information(self, t, b))
         self._info_buttons[key] = btn
         return btn
@@ -2361,7 +2366,19 @@ class MainWindow(QMainWindow):
         row.addWidget(self._make_info_btn(key))
         if stretch_after:
             row.addStretch(1)
+        self._name_for_screen_readers(wrap, key)
         return wrap
+
+    def _name_for_screen_readers(self, row: QWidget, key: str) -> None:
+        """Let the fields and buttons of a row say which setting they belong to."""
+        title, tip, _ = SETTING_INFO[key]
+        fields = [w for w in row.findChildren(QWidget) if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QCheckBox))]
+        boxes = row.findChildren(QCheckBox)
+        for field in fields:
+            field.setAccessibleName(f"{title}: {field.text()}" if len(boxes) > 1 else title)
+            field.setAccessibleDescription(tip)
+        for btn in row.findChildren(QPushButton):
+            btn.setAccessibleName(f"{btn.accessibleName() or btn.text().rstrip('.')}: {title}")
 
     def _make_advanced_drawer(
         self, collapsed_label: str, expanded_label: str
@@ -2426,6 +2443,7 @@ class MainWindow(QMainWindow):
         at_hdr.addWidget(self.cb_allow_hw_detect, 1)
         at_hdr.addWidget(self._make_info_btn("allow_hardware_detection"))
         at_lay.addLayout(at_hdr)
+        self._name_for_screen_readers(auto_tune_card, "allow_hardware_detection")
 
         self.lbl_app_hw_summary = QLabel("")
         self.lbl_app_hw_summary.setObjectName("MutedHint")
@@ -2498,7 +2516,7 @@ class MainWindow(QMainWindow):
 
         # --- Advanced Detection & Clipping Settings (collapsed by default) ---
         self.btn_app_advanced, self.app_advanced_box, adv_form = self._make_advanced_drawer(
-            "Advanced Detection & Clipping Settings  (Speed Mode, GPU/CPU, Workers, Sample Rate, Merge Gap, Cooldown)",
+            "Advanced Detection & Clipping Settings  (Speed Mode, GPU/CPU, Workers, Sample Rate, Merge Gap, Wait Time)",
             "Hide Advanced Detection & Clipping Settings",
         )
         adv_label_w = app_label_w - 14
@@ -2570,7 +2588,7 @@ class MainWindow(QMainWindow):
         self.sp_idle.setMaximumWidth(120)
         idle_wrap, _, _ = self._with_step_controls(self.sp_idle)
         adv_form.addRow(
-            self._aligned_label("Wait After Game Closes (Idle Cooldown):", adv_label_w),
+            self._aligned_label("Wait After Game Closes:", adv_label_w),
             self._with_info(idle_wrap, "idle_sec"),
         )
 
@@ -2867,11 +2885,13 @@ class MainWindow(QMainWindow):
         btn_down.setObjectName("StepControlBtn")
         btn_down.setFixedSize(30, 30)
         btn_down.setToolTip("Decrease value")
+        btn_down.setAccessibleName("Decrease")
         btn_down.clicked.connect(lambda _checked=False, target=spin: target.stepDown())
         btn_up = QPushButton("+")
         btn_up.setObjectName("StepControlBtn")
         btn_up.setFixedSize(30, 30)
         btn_up.setToolTip("Increase value")
+        btn_up.setAccessibleName("Increase")
         btn_up.clicked.connect(lambda _checked=False, target=spin: target.stepUp())
         row.addWidget(btn_down)
         row.addWidget(spin)
