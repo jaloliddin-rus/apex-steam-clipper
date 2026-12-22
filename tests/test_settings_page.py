@@ -12,11 +12,11 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QAccessible, QFontDatabase
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLineEdit
-from PySide6.QtWidgets import QMessageBox, QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit
+from PySide6.QtWidgets import QMessageBox, QPushButton, QStyle, QStyleOptionComboBox, QToolButton, QWidget
 
 from apex_clipper import gui, steam_config as sc
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
@@ -708,7 +708,47 @@ class LookTests(SettingsPageCase):
                 self.assertGreater(self.contrast(self.rule(sheet, off), self.rule(sheet, off, "color")), 3)
                 for status in ("QLabel#SettingsStatus", 'QLabel#SettingsStatus[warn="true"]'):
                     self.assertGreater(self.contrast(self.rule(sheet, status, "color"), back), 4.5)
-        self.assertEqual(gui._STATE_COLORS["scanning"], "#3b82f6")
+                self.assertEqual(self.rule(sheet, "QToolButton#InfoBtn:focus", "border-color"), blue)
+        win = self.window()
+        for theme, blue in (("dark", "#3b82f6"), ("light", "#2563eb")):
+            win.cfg.theme = theme
+            win._on_status_changed("scanning", "")
+            self.assertIn(blue, win.status_dot.styleSheet())
+            win._on_status_changed("watching", "")
+            self.assertIn("#22c55e", win.status_dot.styleSheet())
+
+    def test_reminder_is_really_amber(self) -> None:
+        for sheet, amber, green in ((gui.DARK_STYLESHEET, "#fbbf24", "#22c55e"), (gui.LIGHT_STYLESHEET, "#b45309", "#15803d")):
+            self.app.setStyleSheet(sheet)
+            self.addCleanup(self.app.setStyleSheet, "")
+            label = self.window().settings_status
+            for warn, color in ((True, amber), (False, green)):
+                label.window()._show_settings_status("text", warn=warn)
+                self.assertEqual(label.palette().color(label.foregroundRole()).name(), color)
+
+    def test_wheel_scrolls_the_page_and_never_changes_a_setting(self) -> None:
+        self.add_account()
+        self.add_account(number="10000002", active=False)
+        win = self.window()
+        win.btn_app_advanced.setChecked(True)
+        win.btn_steam_advanced.setChecked(True)
+        win.tabs.tabBar().setFocus()
+        self.app.processEvents()
+        page, bar = win.settings_scroll.widget(), win.settings_scroll.verticalScrollBar()
+        before = win._app_form(), win._steam_page(), win.cmb_steam_account.currentIndex()
+        fields = page.findChildren(QComboBox) + page.findChildren(QAbstractSpinBox)
+        self.assertTrue(fields)
+        for field in fields:
+            with self.subTest(field.accessibleName()):
+                win.settings_scroll.ensureWidgetVisible(field)
+                self.app.processEvents()
+                place, down = bar.value(), bar.value() < bar.maximum()
+                over_field = QPointF(field.mapTo(win, field.rect().center()))
+                QTest.wheelEvent(win.windowHandle(), over_field, QPoint(0, -120 if down else 120))
+                self.assertEqual(bar.value() > place, down)
+                self.assertNotEqual(bar.value(), place)
+        self.assertEqual((win._app_form(), win._steam_page(), win.cmb_steam_account.currentIndex()), before)
+        self.assertIs(win.focusWidget(), win.tabs.tabBar())  # or the arrow keys would change a field now
 
     def test_every_picture_exists_and_is_part_of_the_built_app(self) -> None:
         for sheet, theme in ((gui.DARK_STYLESHEET, "dark"), (gui.LIGHT_STYLESHEET, "light")):
@@ -720,12 +760,47 @@ class LookTests(SettingsPageCase):
         for file in (root / "apex_clipper" / "assets").iterdir():
             self.assertIn(f'("apex_clipper/assets/{file.name}"', spec)
 
-    @unittest.skipUnless(Path("C:/Windows/Fonts/segoeui.ttf").exists(), "needs the font of Windows for the real widths")
-    def test_page_fits_into_the_smallest_window(self) -> None:
+    def use_real_look(self) -> None:
         fonts = [QFontDatabase.addApplicationFont(f"C:/Windows/Fonts/{name}.ttf") for name in ("segoeui", "seguisb", "segoeuib")]
         self.addCleanup(lambda: [QFontDatabase.removeApplicationFont(number) for number in fonts])
         self.app.setStyleSheet(gui.DARK_STYLESHEET)
         self.addCleanup(self.app.setStyleSheet, "")
+
+    @unittest.skipUnless(Path("C:/Windows/Fonts/segoeui.ttf").exists(), "needs the font of Windows for the real widths")
+    def test_texts_that_the_hardware_check_makes_longer_are_not_cut_off(self) -> None:
+        self.use_real_look()
+        win = self.window()
+        win.resize(820, 500)
+        win.btn_app_advanced.setChecked(True)
+        self.app.processEvents()
+        gui.detect_video_devices.return_value = [("auto", "GPU 0: NVIDIA GeForce RTX 4070 Laptop GPU (Direct3D 11)")]
+        win.cb_allow_hw_detect.click()
+        self.app.processEvents()
+        for box in (win.cmb_device, win.cmb_workers):
+            option = QStyleOptionComboBox()
+            box.initStyleOption(option)
+            room = box.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxEditField, box)
+            self.assertGreaterEqual(room.width(), box.fontMetrics().horizontalAdvance(box.currentText()), box.currentText())
+        self.assertEqual(win.settings_scroll.horizontalScrollBar().maximum(), 0)
+
+    @unittest.skipUnless(Path("C:/Windows/Fonts/segoeui.ttf").exists(), "needs the font of Windows for the real widths")
+    def test_long_folder_in_the_status_is_not_cut_off_in_the_smallest_window(self) -> None:
+        self.use_real_look()
+        self.clips = self.root / "a_folder_with_a_long_name" / "and_another_one_inside_of_it" / "auto_clips"
+        self.add_clip()
+        win = self.window()
+        win.resize(820, 500)
+        win.ed_out_dir.setText(str(self.root / "new"))
+        win.btn_save_settings.click()
+        self.app.processEvents()
+        label = win.settings_status
+        self.assertIn("and_another_one_inside_of_it", label.text())
+        self.assertGreaterEqual(label.width(), label.minimumSizeHint().width())  # room for the longest piece
+        self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+
+    @unittest.skipUnless(Path("C:/Windows/Fonts/segoeui.ttf").exists(), "needs the font of Windows for the real widths")
+    def test_page_fits_into_the_smallest_window(self) -> None:
+        self.use_real_look()
         self.add_account(SAMPLE_LOCALCONFIG_WITH_GR)
         self.add_account(APEX_ON.replace("120min", "1440min").replace("preset_low", "preset_medium"), "10000002", active=False)
         win = self.window()

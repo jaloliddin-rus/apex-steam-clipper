@@ -269,7 +269,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     padding: 6px 10px;
     color: #f1f5f9;
 }
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QToolButton#InfoBtn:focus {
     border-color: #3b82f6;
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
@@ -744,7 +744,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     padding: 6px 10px;
     color: #1f2937;
 }
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QToolButton#InfoBtn:focus {
     border-color: #2563eb;
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
@@ -2534,6 +2534,7 @@ class MainWindow(QMainWindow):
         self.cmb_device = QComboBox()
         self._populate_device_combo(self.cfg.decode_device)
         self.cmb_device.setMaximumWidth(460)
+        self.cmb_device.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)  # the hardware check changes the texts
         self.cmb_device.currentIndexChanged.connect(self._update_auto_worker_label)
         adv_form.addRow(
             self._aligned_label("Processing Hardware:", adv_label_w),
@@ -2546,6 +2547,7 @@ class MainWindow(QMainWindow):
         self.cmb_workers.addItem("2 workers (Balanced)", 2)
         self.cmb_workers.addItem("4 workers (Fastest)", 4)
         self.cmb_workers.setMaximumWidth(360)
+        self.cmb_workers.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self._update_auto_worker_label()
         self._update_app_hw_summary_label()
         self.cmb_workers.setToolTip(
@@ -2602,6 +2604,10 @@ class MainWindow(QMainWindow):
         sc_lay.addWidget(self.steam_card)
         sc_lay.addStretch(1)
         scroll.setWidget(scroll_content)
+        for field in scroll_content.findChildren(QComboBox) + scroll_content.findChildren(QAbstractSpinBox):
+            # A field that comes under the mouse while the player scrolls must keep its value: the page gets the wheel
+            field.wheelEvent = lambda event: event.ignore()
+            field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         outer.addWidget(scroll, 1)
 
         save_row = QHBoxLayout()
@@ -5085,7 +5091,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_status_changed(self, state_key: str, message: str) -> None:
-        color = _STATE_COLORS.get(state_key, "#94a3b8")
+        color = "#2563eb" if (state_key, self.cfg.theme) == ("scanning", "light") else _STATE_COLORS.get(state_key, "#94a3b8")
         self.status_dot.setStyleSheet(f"color: {color}; font-size: 14px;")
         self.status_label.setText(message)
         self.tray.setToolTip(f"Apex Clipper — {message}")
