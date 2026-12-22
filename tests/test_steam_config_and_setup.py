@@ -539,7 +539,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         self.assertEqual(st_high.video_max_height, 1440)
         self.assertEqual(st_high.video_bitrate, "preset_default")
         self.assertEqual(st_high.max_fps, 60)
-        self.assertEqual(st_high.background_minutes, 120)
+        self.assertEqual(st_high.background_minutes, 300)  # 10 GB per hour, 10% of 500 GB
 
         # 2) Mid-range 1080p dual-GPU laptop (dGPU at adapter index 1)
         mid_laptop = hw_mod.HardwareProfile(
@@ -564,7 +564,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         self.assertEqual(st_mid.video_max_height, 0)  # Native 1080p
         self.assertEqual(st_mid.video_bitrate, "preset_medium")
         self.assertEqual(st_mid.max_fps, 60)
-        self.assertEqual(st_mid.background_minutes, 60)
+        self.assertEqual(st_mid.background_minutes, 120)
 
         # 3) Budget iGPU laptop with limited disk space
         entry_laptop = hw_mod.HardwareProfile(
@@ -589,7 +589,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         self.assertFalse(st_entry.enable_h265)  # H.264 for entry iGPU
         self.assertEqual(st_entry.video_bitrate, "preset_low")
         self.assertEqual(st_entry.max_fps, 30)
-        self.assertEqual(st_entry.background_minutes, 30)
+        self.assertEqual(st_entry.background_minutes, 60)
 
         # 4) CPU-only machine
         cpu_pc = hw_mod.HardwareProfile(
@@ -612,7 +612,91 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         self.assertFalse(st_cpu.enable_h265)
         self.assertEqual(st_cpu.video_max_height, 720)
         self.assertEqual(st_cpu.max_fps, 30)
-        self.assertEqual(st_cpu.background_minutes, 15)
+        self.assertEqual(st_cpu.background_minutes, 60)
+
+    def test_recommended_length_uses_a_tenth_of_free_space(self) -> None:
+        def rec(free_gb: float | None, **current) -> tuple[sc.SteamGameRecordingSettings, str]:
+            # High (120 GB free or more) or Medium at 1440p, Low at 1080p (less than 40 GB free)
+            hw = hw_mod.HardwareProfile(
+                gpu_name="High GPU", gpu_vendor_id=0x1002, gpu_vram_mb=16384, has_hardware_gpu=True, is_discrete_gpu=True,
+                cpu_threads=16, ram_gb=32.0, screen_width=2560, screen_height=1440, screen_refresh_hz=144, free_disk_gb=free_gb,
+            )
+            existing = sc.SteamGameRecordingSettings(**current) if current else None
+            return sc.recommend_steam_recording_settings(hw, existing=existing)
+
+        self.assertAlmostEqual(sc.recording_gb_per_hour("preset_medium", 1080), 4.15)
+        self.assertAlmostEqual(sc.recording_gb_per_hour("preset_default", 1440), 10.0)
+        for free_gb, minutes in ((2700, 480), (500, 300), (100, 60), (30, 60), (15, 30), (5, 15), (None, 120)):
+            with self.subTest(free_gb=free_gb):
+                self.assertEqual(rec(free_gb)[0].background_minutes, minutes)
+        # A longer length of the player is kept, unless it would fill more than half of the free space
+        self.assertEqual(rec(500, background_minutes=900)[0].background_minutes, 900)
+        self.assertEqual(rec(500, background_minutes=1600)[0].background_minutes, 300)
+        self.assertEqual(rec(None, background_minutes=240)[0].background_minutes, 240)
+        self.assertEqual(rec(500, background_minutes=60)[0].background_minutes, 300)
+
+        st, reason = rec(500, audio_option=sc.AUDIO_GAME_ONLY, export_codec=sc.EXPORT_CODEC_H264)
+        self.assertEqual(st.audio_option, sc.AUDIO_ALL_SYSTEM)
+        self.assertEqual(st.export_codec, sc.EXPORT_CODEC_H264)
+        for part in ("300 min", "about 50 GB", "All system audio", "Discord and music"):
+            self.assertIn(part, reason)
+        st, reason = rec(500, audio_option=sc.AUDIO_SELECT_APPS)
+        self.assertEqual(st.audio_option, sc.AUDIO_SELECT_APPS)
+        self.assertNotIn("Discord", reason)
+
+    def test_steam_card_shows_disk_use_and_warns_about_game_audio_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lc = Path(tmp) / "localconfig.vdf"
+            lc.write_text(SAMPLE_LOCALCONFIG_WITH_GR.replace('\t\t\t"1172470"', '\t\t\t"1172471"'), encoding="utf-8")
+            acc = sc.SteamAccount("10000001", lc, Path(tmp) / "gamerecordings", account_name="test_user")
+            hw = hw_mod.HardwareProfile(
+                gpu_name="High GPU", gpu_vendor_id=0x1002, gpu_vram_mb=16384, has_hardware_gpu=True, is_discrete_gpu=True,
+                cpu_threads=16, ram_gb=32.0, screen_width=2560, screen_height=1440, screen_refresh_hz=144, free_disk_gb=2700.0,
+            )
+            with (
+                patch.dict(os.environ, {"APPDATA": tmp}),
+                patch.object(gui_mod, "list_steam_accounts", return_value=[acc]),
+                patch.object(gui_mod, "check_steam_write_ready", return_value=(False, "steam_running")),
+                patch.object(gui_mod, "detect_hardware", return_value=hw),
+            ):
+                win = gui_mod.MainWindow(AppConfig(recordings_dir=tmp, output_dir=tmp), start_worker=False)
+                self.addCleanup(win.shutdown_for_quit)
+                self.assertIn("Game audio only: Apex sound may be missing", win.lbl_steam_status.text())
+                self.assertEqual(win.lbl_steam_status.property("steamState"), "warn")
+                dlg = gui_mod.FirstRunSetupDialog(tmp)
+                self.addCleanup(dlg.close)
+                self.assertIn("Apex sound may be missing", dlg.lbl_steam_summary_note.text())
+                self.assertEqual(dlg.lbl_steam_summary_badge.property("steamState"), "warn")
+                self.assertEqual(win.lbl_steam_cost.text(), "about 8 GB")
+                win.sp_steam_minutes.setValue(240)
+                self.assertEqual(win.lbl_steam_cost.text(), "about 17 GB")
+                win.cmb_steam_height.setCurrentIndex(win.cmb_steam_height.findData(1440))
+                self.assertEqual(win.lbl_steam_cost.text(), "about 30 GB")
+                win.cmb_steam_quality.setCurrentIndex(win.cmb_steam_quality.findData("preset_low"))
+                self.assertEqual(win.lbl_steam_cost.text(), "about 20 GB")
+                win.cmb_steam_height.setCurrentIndex(win.cmb_steam_height.findData(0))
+                self.assertEqual(win.lbl_steam_cost.text(), "about 11 GB at 1080p")
+                win.cb_allow_hw_detect.setChecked(True)  # Now the 1440p screen is known
+                self.assertEqual(win.lbl_steam_cost.text(), "about 20 GB")
+                win.cmb_steam_mode.setCurrentIndex(win.cmb_steam_mode.findData(sc.MODE_MANUAL))
+                self.assertEqual(win.lbl_steam_cost.text(), "")
+
+                win.cmb_steam_export_codec.setCurrentIndex(win.cmb_steam_export_codec.findData(sc.EXPORT_CODEC_H264))
+                win.cmb_steam_audio.setCurrentIndex(win.cmb_steam_audio.findData(sc.AUDIO_SELECT_APPS))
+                win.btn_steam_recommend.click()
+                self.assertEqual(win.cmb_steam_audio.currentData(), sc.AUDIO_SELECT_APPS)
+                win.cmb_steam_audio.setCurrentIndex(win.cmb_steam_audio.findData(sc.AUDIO_GAME_ONLY))
+                win.btn_steam_recommend.click()
+                self.assertEqual(win.sp_steam_minutes.value(), 480)
+                self.assertEqual(win.lbl_steam_cost.text(), "about 80 GB")
+                self.assertEqual(win.cmb_steam_audio.currentData(), sc.AUDIO_ALL_SYSTEM)
+                self.assertEqual(win.cmb_steam_export_codec.currentData(), sc.EXPORT_CODEC_H264)
+                self.assertIn("Discord and music", win.lbl_steam_feedback.text())
+
+                lc.write_text(lc.read_text(encoding="utf-8").replace('"Audio_Mic"', '"Recording_Audio_Option"\t\t"1"\n\t\t"Audio_Mic"'), encoding="utf-8")
+                win.refresh_steam_recording_status()
+                self.assertIn("All system audio", win.lbl_steam_status.text())
+                self.assertEqual(win.lbl_steam_status.property("steamState"), "ok")
 
     def test_file_lock_probe_preserves_mtime_and_detects_exclusive_hold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

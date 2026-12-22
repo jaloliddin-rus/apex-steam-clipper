@@ -54,6 +54,15 @@ VIDEO_MAX_HEIGHTS: tuple[tuple[int, str], ...] = (
 )
 VALID_HEIGHTS = frozenset(h for h, _ in VIDEO_MAX_HEIGHTS)
 
+# Video kbps for each preset as (minimum height, kbps), read from Steam's own UI script.
+_STEAM_VIDEO_KBPS: dict[str, tuple[tuple[int, int], ...]] = {
+    "preset_low": ((2160, 19000), (1440, 11000), (1080, 6000), (0, 3750)),
+    "preset_medium": ((2160, 28500), (1440, 16500), (1080, 9000), (0, 5600)),
+    "preset_default": ((2160, 38000), (1440, 22000), (1080, 12000), (0, 7500)),
+    "preset_ultra": ((2160, 50000), (1440, 32000), (1080, 24000), (0, 12000)),
+}
+_AUDIO_GB_PER_HOUR = 0.1
+
 MAX_FPS_OPTIONS: tuple[int, ...] = (30, 60)
 
 # Audio source enum verified in SteamUI.dll (EGRAudio)
@@ -81,6 +90,7 @@ EXPORT_CODEC_OPTIONS: tuple[tuple[int, str], ...] = (
 MIN_BACKGROUND_MINUTES = 5
 MAX_BACKGROUND_MINUTES = 9999
 DEFAULT_BACKGROUND_MINUTES = 120
+MAX_RECOMMENDED_MINUTES = 480
 
 # Processes that own localconfig.vdf in memory (SteamService.exe stays running and is excluded).
 STEAM_BLOCKING_PROCESSES = frozenset({"steam.exe", "steamwebhelper.exe"})
@@ -174,8 +184,21 @@ class SteamGameRecordingSettings:
     def height_short_label(self) -> str:
         return "Auto" if self.video_max_height <= 0 else f"{self.video_max_height}p"
 
+    def audio_short_label(self) -> str:
+        return dict(AUDIO_OPTIONS)[self.audio_option].split(" (", 1)[0]
+
 
 # ---------- Hardware-Based Steam Recommendation ----------
+
+
+def recording_gb_per_hour(quality: str, height: int) -> float:
+    """Disk space one hour of recording needs at this quality preset and video height."""
+    kbps = next(rate for min_height, rate in _STEAM_VIDEO_KBPS[quality] if height >= min_height)
+    return kbps * 3600 / 8 / 1_000_000 + _AUDIO_GB_PER_HOUR
+
+
+def disk_use_label(gb: float) -> str:
+    return f"about {gb:.0f} GB" if gb >= 1 else "under 1 GB"
 
 
 def recommend_steam_recording_settings(
@@ -228,18 +251,23 @@ def recommend_steam_recording_settings(
     else:
         bitrate = "preset_low"
 
-    # Background length based on available disk space
+    # Background length: Steam shares it between all Apex sessions of an evening, so take the longest one
+    # that needs at most 10% of the free space.
+    gb_per_hour = recording_gb_per_hour(bitrate, max_height or scr_h)
     if free_gb is not None:
-        if free_gb >= 150:
-            minutes = 120
-        elif free_gb >= 70:
-            minutes = 60
-        elif free_gb >= 30:
-            minutes = 30
-        else:
-            minutes = 15
+        fits = int(free_gb * 0.10 / gb_per_hour * 60)
+        minutes = min(MAX_RECOMMENDED_MINUTES, max(15, fits - fits % (30 if fits >= 60 else 15)))
     else:
         minutes = 120 if tier == "high" else 60
+    if existing is not None and existing.background_minutes > minutes:
+        # Never shorten the player's own length, unless it would fill more than half of the free space
+        if free_gb is None or existing.background_minutes / 60 * gb_per_hour <= free_gb / 2:
+            minutes = existing.background_minutes
+
+    # Steam's "Game audio only" can miss Apex sound
+    audio = AUDIO_ALL_SYSTEM
+    if existing is not None and existing.audio_option == AUDIO_SELECT_APPS:
+        audio = AUDIO_SELECT_APPS
 
     rec = SteamGameRecordingSettings(
         mode=MODE_BACKGROUND,
@@ -250,11 +278,11 @@ def recommend_steam_recording_settings(
         background_record_path=existing.background_record_path if existing is not None else "",
         hardware_encode=hw_encode,
         enable_h265=use_h265,
-        audio_option=existing.audio_option if existing is not None else AUDIO_GAME_ONLY,
+        audio_option=audio,
         record_mic=existing.record_mic if existing is not None else False,
         force_mic_mono=existing.force_mic_mono if existing is not None else False,
         mic_agc=existing.mic_agc if existing is not None else True,
-        export_codec=EXPORT_CODEC_DEFAULT,
+        export_codec=existing.export_codec if existing is not None else EXPORT_CODEC_DEFAULT,
         apex_per_game_disabled=existing.apex_per_game_disabled if existing is not None else False,
         apex_per_game_bitrate=existing.apex_per_game_bitrate if existing is not None else "",
         has_section=existing.has_section if existing is not None else False,
@@ -262,7 +290,13 @@ def recommend_steam_recording_settings(
 
     h_label = "Auto (native)" if max_height == 0 else f"{max_height}p"
     codec_label = "H.265 (GPU)" if (hw_encode and use_h265) else ("H.264 (GPU)" if hw_encode else "H.264 (CPU)")
-    reason = f"Recommended: {minutes} min · {rec.quality_short_label()} · {h_label} · {max_fps} fps · {codec_label}"
+    audio_label = rec.audio_short_label()
+    if audio == AUDIO_ALL_SYSTEM:
+        audio_label += " (also records Discord and music)"
+    reason = (
+        f"Recommended: {minutes} min ({disk_use_label(minutes / 60 * gb_per_hour)}) · {rec.quality_short_label()} · "
+        f"{h_label} · {max_fps} fps · {codec_label} · {audio_label}"
+    )
     return rec, reason
 
 

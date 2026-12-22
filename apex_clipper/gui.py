@@ -78,6 +78,7 @@ from apex_clipper.steam import (
     discover_sessions_in_path,
     extract_thumbnail,
     probe_duration_sec,
+    probe_no_sound,
     terminate_active_ffmpeg,
     validate_recordings_folder,
 )
@@ -96,13 +97,16 @@ from apex_clipper.steam_config import (
     SteamAccount,
     SteamGameRecordingSettings,
     SteamRunningError,
+    VALID_QUALITY_KEYS,
     VIDEO_MAX_HEIGHTS,
     VdfParseError,
     check_steam_write_ready,
+    disk_use_label,
     is_steam_running,
     list_steam_accounts,
     read_game_recording_settings,
     recommend_steam_recording_settings,
+    recording_gb_per_hour,
     write_game_recording_settings,
 )
 from apex_clipper.worker import WatcherWorker
@@ -1139,7 +1143,10 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Steam Background Recording Length",
         "How many minutes of rolling background video Steam keeps before overwriting old footage.",
         "Sets how far back Steam keeps background gameplay footage (minimum 5 minutes; Steam default is 120 minutes).\n\n"
-        "Longer windows use more disk space but keep more matches available for scanning.",
+        "All your Apex sessions share this limit. When it is full, Steam deletes the oldest footage first, "
+        "so a long evening can lose its first matches before they are scanned.\n\n"
+        "Longer is better if you have the disk space: 240 to 480 minutes covers a whole evening. "
+        "The number next to the field shows how much space it needs.",
     ),
     "steam_quality": (
         "Steam Video Quality",
@@ -1341,6 +1348,11 @@ def _fmt_ms(ms: int) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _fmt_long(sec: float) -> str:
+    h, m = divmod(int(sec // 60), 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
 def _format_session_date(sess: SteamSession) -> str:
     m = _SESSION_TS_RE.search(sess.session_id)
     if m:
@@ -1360,6 +1372,7 @@ def _format_clip_label(
     *,
     size_bytes: int | None = None,
     mtime: float | None = None,
+    no_sound: bool = False,
 ) -> str:
     if size_bytes is None or mtime is None:
         st = mp4_path.stat()
@@ -1367,16 +1380,15 @@ def _format_clip_label(
         mtime = st.st_mtime
     size_mb = size_bytes / (1024 * 1024)
     dur_txt = f"{int(round(duration_sec))}s" if duration_sec and duration_sec > 0 else ""
+    meta = " • ".join(x for x in ("NO SOUND" if no_sound else "", dur_txt, f"{size_mb:.1f} MB") if x)
     m = _TAG_RE.match(mp4_path.stem)
     if m:
         date_s, time_s, _offset_s, tags_s = m.groups()
         dt_disp = f"{date_s[0:4]}-{date_s[4:6]}-{date_s[6:8]} {time_s[0:2]}:{time_s[2:4]}"
         tags = tags_s.replace("_", " · ").upper()
-        meta = " • ".join(x for x in (dur_txt, f"{size_mb:.1f} MB") if x)
-        return f"{tags}\n{dt_disp}\n{meta}" if meta else f"{tags}\n{dt_disp}"
+        return f"{tags}\n{dt_disp}\n{meta}"
     ts = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-    meta = " • ".join(x for x in (dur_txt, f"{size_mb:.1f} MB") if x)
-    return f"{mp4_path.stem}\n{ts}\n{meta}" if meta else f"{mp4_path.stem}\n{ts}"
+    return f"{mp4_path.stem}\n{ts}\n{meta}"
 
 
 class FirstRunSetupDialog(QDialog):
@@ -1647,9 +1659,12 @@ class FirstRunSetupDialog(QDialog):
         who = primary.account_name or f"Account {primary.account_id}"
         if gr.is_recording_apex_in_background:
             self.lbl_steam_summary_badge.setText("Steam Recording: ON")
-            self.lbl_steam_summary_badge.setProperty("steamState", "ok")
+            game_only = gr.audio_option == AUDIO_GAME_ONLY
+            self.lbl_steam_summary_badge.setProperty("steamState", "warn" if game_only else "ok")
             self.lbl_steam_summary_note.setText(
-                f"{who} — Background recording active ({gr.background_minutes} min, {gr.quality_short_label()}, {gr.height_short_label()})."
+                f"{who} — Background recording active ({gr.background_minutes} min, {gr.quality_short_label()}, "
+                f"{gr.height_short_label()}, {gr.audio_short_label()})."
+                + (" Apex sound may be missing: choose All system audio in Settings." if game_only else "")
             )
         elif gr.mode == MODE_BACKGROUND and gr.apex_per_game_disabled:
             self.lbl_steam_summary_badge.setText("Apex Recording: Disabled")
@@ -1714,7 +1729,7 @@ class FirstRunSetupDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    _thumb_ready = Signal(int, str, str, float)  # (epoch, mp4_path, thumb_path, duration_sec)
+    _thumb_ready = Signal(int, str, str, float, bool)  # (epoch, mp4_path, thumb_path, duration_sec, no_sound)
 
     def __init__(self, cfg: AppConfig, *, start_worker: bool = True, defer_initial_load: bool = False) -> None:
         super().__init__()
@@ -1727,6 +1742,7 @@ class MainWindow(QMainWindow):
         self._scan_pending = False
         self._current_clip: Path | None = None
         self._seeking = False
+        self._start_ms = 0  # where to start once the player has opened the clip
         self._volume_save_timer = QTimer(self)
         self._volume_save_timer.setSingleShot(True)
         self._volume_save_timer.setInterval(500)
@@ -1746,6 +1762,7 @@ class MainWindow(QMainWindow):
         self._thumb_inflight: set[tuple[int, Path]] = set()
         self._failed_thumb_keys: set[str] = set()
         self._clip_durations: dict[str, float] = {}
+        self._clip_no_sound: dict[str, bool] = {}
         self._pending_dur_save_dir: Path | None = None
         self._dur_save_timer = QTimer(self)
         self._dur_save_timer.setSingleShot(True)
@@ -1757,6 +1774,7 @@ class MainWindow(QMainWindow):
         self._steam_account_readable: bool = True
         self._steam_form_dirty: bool = False
         self._steam_banner_dismissed: bool = False
+        self._warnings: dict[str, str] = {}  # kind -> newest message
         self._last_steam_file_sig: tuple[str, int, int] | None = None
         self._last_steam_gate_state: str = ""
         self._last_no_steam_poll: float = 0.0
@@ -1797,6 +1815,7 @@ class MainWindow(QMainWindow):
         self.worker.clip_saved.connect(self._on_clip_saved)
         self.worker.batch_finished.connect(self._on_batch_finished)
         self.worker.error_occurred.connect(self._on_error)
+        self.worker.warning_raised.connect(self._on_warning)
         if self.cfg.auto_watch_paused:
             self.worker.set_paused(True)
             self.btn_pause.setText("Auto-Watch: OFF")
@@ -1904,6 +1923,25 @@ class MainWindow(QMainWindow):
         sb_lay.addWidget(btn_banner_dismiss)
         self.steam_banner.setVisible(False)
         main_layout.addWidget(self.steam_banner)
+
+        # Problems found while watching (no sound, lost footage). Stays until the player dismisses it.
+        self.notice_bar = QFrame()
+        self.notice_bar.setObjectName("SteamBanner")
+        nb_lay = QHBoxLayout(self.notice_bar)
+        nb_lay.setContentsMargins(16, 7, 16, 7)
+        nb_lay.setSpacing(10)
+        self.lbl_notice = QLabel("")
+        self.lbl_notice.setStyleSheet("font-weight: 600; background: transparent;")
+        self.lbl_notice.setWordWrap(True)
+        self.btn_notice_length = QPushButton("Recording length...")
+        self.btn_notice_length.clicked.connect(self._open_steam_settings_section)
+        self.btn_notice_dismiss = QPushButton("Dismiss")
+        self.btn_notice_dismiss.clicked.connect(self._dismiss_notice)
+        nb_lay.addWidget(self.lbl_notice, 1)
+        nb_lay.addWidget(self.btn_notice_length)
+        nb_lay.addWidget(self.btn_notice_dismiss)
+        self.notice_bar.setVisible(False)
+        main_layout.addWidget(self.notice_bar)
 
         # Tabs
         self.tabs = QTabWidget()
@@ -2143,8 +2181,8 @@ class MainWindow(QMainWindow):
         lay.addLayout(act_row)
 
         # Sessions table
-        self.session_table = QTableWidget(0, 5)
-        self.session_table.setHorizontalHeaderLabels(["Session", "Type", "Length", "Size", "Cache Status"])
+        self.session_table = QTableWidget(0, 6)
+        self.session_table.setHorizontalHeaderLabels(["Session", "Type", "Length", "Size", "Cache Status", "Notes"])
         self.session_table.verticalHeader().setVisible(False)
         self.session_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.session_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -2154,6 +2192,7 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.session_table.itemChanged.connect(self._on_session_item_changed)
         self.session_table.cellClicked.connect(self._on_session_cell_clicked)
         lay.addWidget(self.session_table, 1)
@@ -2514,10 +2553,12 @@ class MainWindow(QMainWindow):
         self.sp_steam_minutes.setMaximumWidth(130)
         min_wrap, min_down, min_up = self._with_step_controls(self.sp_steam_minutes)
         self._steam_min_step_btns = (min_down, min_up)
-        form.addRow(
-            self._aligned_label("Background Length:", steam_label_w),
-            self._with_info(min_wrap, "steam_minutes"),
-        )
+        self.lbl_steam_cost = QLabel("")
+        self.lbl_steam_cost.setObjectName("MutedHint")
+        self.sp_steam_minutes.valueChanged.connect(self._update_steam_cost_label)
+        min_field = self._with_info(min_wrap, "steam_minutes")
+        min_field.layout().insertWidget(2, self.lbl_steam_cost)
+        form.addRow(self._aligned_label("Background Length:", steam_label_w), min_field)
 
         self.cb_steam_reenable_apex = QCheckBox(
             "Apex Legends is disabled in Steam's per-game settings — check to re-enable recording for Apex"
@@ -2538,6 +2579,7 @@ class MainWindow(QMainWindow):
         for q_key, q_label in QUALITY_PRESETS:
             self.cmb_steam_quality.addItem(q_label, q_key)
         self.cmb_steam_quality.setMaximumWidth(300)
+        self.cmb_steam_quality.currentIndexChanged.connect(self._update_steam_cost_label)
         sadv_form.addRow(
             self._aligned_label("Video Quality:", sadv_label_w),
             self._with_info(self.cmb_steam_quality, "steam_quality"),
@@ -2547,6 +2589,7 @@ class MainWindow(QMainWindow):
         for h_val, h_label in VIDEO_MAX_HEIGHTS:
             self.cmb_steam_height.addItem(h_label, h_val)
         self.cmb_steam_height.setMaximumWidth(300)
+        self.cmb_steam_height.currentIndexChanged.connect(self._update_steam_cost_label)
         sadv_form.addRow(
             self._aligned_label("Max Video Height:", sadv_label_w),
             self._with_info(self.cmb_steam_height, "steam_height"),
@@ -2774,6 +2817,7 @@ class MainWindow(QMainWindow):
         self._update_app_hw_summary_label()
         if hasattr(self, "lbl_hw_summary"):
             self._update_hardware_summary_label(self._selected_steam_account())
+            self._update_steam_cost_label()
 
     def _update_auto_worker_label(self, _index: int = -1) -> None:
         if self.cb_allow_hw_detect.isChecked():
@@ -2794,6 +2838,7 @@ class MainWindow(QMainWindow):
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
         self.player.errorOccurred.connect(self._on_player_error)
 
     def _setup_tray(self) -> None:
@@ -2936,8 +2981,7 @@ class MainWindow(QMainWindow):
         self._steam_watch_timer.stop()
         if not self._quitting and self.cfg.minimize_to_tray and QSystemTrayIcon.isSystemTrayAvailable():
             # Release open MP4 handles and decoder buffers while hidden in the tray
-            self.player.stop()
-            self.player.setSource(QUrl())
+            self._release_player()
             if self.isVisible() and not self.cfg.tray_hint_shown:
                 self._show_tray_hint()
             self.hide()
@@ -3037,6 +3081,7 @@ class MainWindow(QMainWindow):
         self.session_table.setRowCount(0)
         self._discovered_sessions = discover_sessions_in_path(Path(self._session_source_dir))
         cache = SessionCache(Path(self.cfg.output_dir))
+        any_notes = False
 
         for row, sess in enumerate(self._discovered_sessions):
             self.session_table.insertRow(row)
@@ -3071,12 +3116,30 @@ class MainWindow(QMainWindow):
                 c4 = QTableWidgetItem("● Unscanned")
                 c4.setForeground(QColor("#64748b" if self.cfg.theme == "light" else "#94a3b8"))
 
+            notes: list[str] = []
+            tips: list[str] = []
+            if sess.no_sound:
+                notes.append("No sound")
+                tips.append("Steam recorded little or no sound in this session, so most of its clips are silent.")
+            if sess.deleted_head_sec >= 60:
+                lost = _fmt_long(sess.deleted_head_sec)
+                notes.append(f"first {lost} deleted")
+                tips.append(
+                    f"The first {lost} was deleted by Steam because its recording limit was full. "
+                    "A longer Background Length in Settings keeps more."
+                )
+            any_notes = any_notes or bool(notes)
+            c5 = QTableWidgetItem(", ".join(notes))
+            c5.setToolTip("\n".join(tips))
+
             self.session_table.setItem(row, 0, c0)
             self.session_table.setItem(row, 1, c1)
             self.session_table.setItem(row, 2, c2)
             self.session_table.setItem(row, 3, c3)
             self.session_table.setItem(row, 4, c4)
+            self.session_table.setItem(row, 5, c5)
 
+        self.session_table.setColumnHidden(5, not any_notes)
         self.session_table.blockSignals(False)
         self._update_scan_selected_btn()
 
@@ -3377,6 +3440,8 @@ class MainWindow(QMainWindow):
             if time.time() - max(cur_mtime, session.latest_mtime) < 60.0:
                 failures.append(f"{folder.name}: active recording detected after confirmation; skipped")
                 continue
+            # Before the move: the watcher may notice the missing folder while the move is still running
+            self.worker.forget_sessions([session.session_id])
             try:
                 moved = QFile.moveToTrash(str(folder))
             except OSError as exc:
@@ -3549,12 +3614,15 @@ class MainWindow(QMainWindow):
             thumb_p = self._clip_thumb_path(mp4, session_key)
             cache_key = self._clip_cache_key(mp4, session_key)
             duration = self._clip_durations.get(cache_key)
-            item = QListWidgetItem(_format_clip_label(mp4, duration, size_bytes=size_bytes, mtime=mtime))
+            no_sound = self._clip_no_sound.get(cache_key)
+            item = QListWidgetItem(
+                _format_clip_label(mp4, duration, size_bytes=size_bytes, mtime=mtime, no_sound=bool(no_sound))
+            )
             item.setData(Qt.ItemDataRole.UserRole, str(mp4))
             has_thumb = _is_cached_thumbnail(thumb_p)
             if has_thumb:
                 item.setIcon(QIcon(QPixmap(str(thumb_p))))
-            if (not has_thumb or duration is None) and str(mp4) not in self._failed_thumb_keys:
+            if (not has_thumb or duration is None or no_sound is None) and str(mp4) not in self._failed_thumb_keys:
                 to_generate.append((mp4, thumb_p, not has_thumb))
             self.clip_list.addItem(item)
             self._clip_items[str(mp4)] = item
@@ -3569,8 +3637,7 @@ class MainWindow(QMainWindow):
                 self._suppress_autoplay = False
         else:
             self._current_clip = None
-            self.player.stop()
-            self.player.setSource(QUrl())
+            self._release_player()
             self._sync_player_view()
             self.now_playing_label.setText("No clips found")
         self._update_clip_actions_enabled()
@@ -3584,6 +3651,7 @@ class MainWindow(QMainWindow):
         self._all_clip_entries = self._scan_output_clips(out_dir)
         thumbs_dir = self._thumbs_dir()
         self._clip_durations = self._load_clip_durations(thumbs_dir / "durations.json")
+        self._clip_no_sound = self._load_clip_no_sound(thumbs_dir / "no_sound.json")
         self._rebuild_clip_session_filter(reset_to_all=select_newest)
         self._populate_clip_list(select_newest=select_newest)
 
@@ -3629,8 +3697,9 @@ class MainWindow(QMainWindow):
                 if need_thumbnail:
                     seek = min(15.0, max(0.5, dur * 0.35)) if dur > 0 else 15.0
                     result = extract_thumbnail(mp4, thumb_p, seek_sec=seek)
+                no_sound = probe_no_sound(mp4)
                 if not self._quitting and epoch == self._thumb_epoch:
-                    self._thumb_ready.emit(epoch, str(mp4), str(result) if result is not None else "", dur)
+                    self._thumb_ready.emit(epoch, str(mp4), str(result) if result is not None else "", dur, no_sound)
             except Exception as exc:
                 logger.warning("Thumbnail worker error for %s: %s", mp4, exc)
             finally:
@@ -3650,17 +3719,23 @@ class MainWindow(QMainWindow):
             self._save_clip_durations(target_dir)
 
     @staticmethod
-    def _load_clip_durations(path: Path) -> dict[str, float]:
+    def _read_clip_cache(path: Path) -> dict:
         if is_reparse_point(path.parent) or is_reparse_point(path):
             return {}
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {}
-        if not isinstance(raw, dict):
-            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    @classmethod
+    def _load_clip_no_sound(cls, path: Path) -> dict[str, bool]:
+        return {name: value for name, value in cls._read_clip_cache(path).items() if isinstance(value, bool)}
+
+    @classmethod
+    def _load_clip_durations(cls, path: Path) -> dict[str, float]:
         durations: dict[str, float] = {}
-        for name, value in raw.items():
+        for name, value in cls._read_clip_cache(path).items():
             try:
                 duration = float(value)
             except (TypeError, ValueError):
@@ -3670,9 +3745,14 @@ class MainWindow(QMainWindow):
         return durations
 
     def _save_clip_durations(self, thumbs_dir: Path) -> None:
+        self._write_clip_cache(thumbs_dir / "durations.json", self._clip_durations)
+        self._write_clip_cache(thumbs_dir / "no_sound.json", self._clip_no_sound)
+
+    @staticmethod
+    def _write_clip_cache(cache_path: Path, data: dict) -> None:
+        thumbs_dir = cache_path.parent
         if is_reparse_point(thumbs_dir):
             return
-        cache_path = thumbs_dir / "durations.json"
         if is_reparse_point(cache_path):
             return
         try:
@@ -3683,7 +3763,7 @@ class MainWindow(QMainWindow):
             tmp_path = Path(tmp_name)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(self._clip_durations, indent=2))
+                    fh.write(json.dumps(data, indent=2))
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp_path, cache_path)
@@ -3691,9 +3771,9 @@ class MainWindow(QMainWindow):
                 tmp_path.unlink(missing_ok=True)
                 raise
         except OSError as exc:
-            logger.warning("Failed to save clip duration cache at %s: %s", cache_path, exc)
+            logger.warning("Failed to save clip details cache at %s: %s", cache_path, exc)
 
-    def _on_thumb_ready(self, epoch: int, mp4_str: str, thumb_str: str, dur: float) -> None:
+    def _on_thumb_ready(self, epoch: int, mp4_str: str, thumb_str: str, dur: float, no_sound: bool = False) -> None:
         if self._quitting or epoch != self._thumb_epoch:
             return
         item = self._clip_items.get(mp4_str)
@@ -3703,7 +3783,12 @@ class MainWindow(QMainWindow):
         cache_key = self._clip_cache_key(p)
         if math.isfinite(dur) and dur > 0:
             self._clip_durations[cache_key] = dur
+            self._clip_no_sound[cache_key] = no_sound
             self._schedule_clip_durations_save(self._thumbs_dir())
+            if self._current_clip == p:
+                self._show_clip_title()
+                if self.player.source().isEmpty():
+                    self._show_known_duration()
         elif not thumb_str:
             self._failed_thumb_keys.add(mp4_str)
         if item is not None:
@@ -3711,7 +3796,11 @@ class MainWindow(QMainWindow):
                 item.setIcon(QIcon(QPixmap(thumb_str)))
                 if self._current_clip == p:
                     self._sync_player_view()
-            item.setText(_format_clip_label(p, self._clip_durations.get(cache_key)))
+            item.setText(
+                _format_clip_label(
+                    p, self._clip_durations.get(cache_key), no_sound=self._clip_no_sound.get(cache_key, False)
+                )
+            )
 
     def _on_clip_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
         if current is None:
@@ -3719,8 +3808,7 @@ class MainWindow(QMainWindow):
         p = Path(current.data(Qt.ItemDataRole.UserRole))
         if not p.exists():
             self._current_clip = None
-            self.player.stop()
-            self.player.setSource(QUrl())
+            self._release_player()
             self._sync_player_view()
             self._update_clip_actions_enabled()
             QTimer.singleShot(0, self.refresh_clips)
@@ -3730,21 +3818,45 @@ class MainWindow(QMainWindow):
             self._update_clip_actions_enabled()
             return
         self._current_clip = p
-        session_key = self._clip_session_key(p)
-        self.now_playing_label.setText(f"{session_key} / {p.name}" if session_key else p.name)
-        self.player.setSource(QUrl.fromLocalFile(str(p)))
+        self._show_clip_title()
+        self._release_player()  # An open clip cannot be replaced by a scan, so only open it to play it.
         self._sync_player_view()
         self._update_clip_actions_enabled()
         if not self._suppress_autoplay and self.isVisible() and self.tabs.currentIndex() == 0:
-            self.player.play()
+            self._toggle_play()
+
+    def _show_clip_title(self) -> None:
+        p = self._current_clip
+        session_key = self._clip_session_key(p)
+        title = f"{session_key} / {p.name}" if session_key else p.name
+        if self._clip_no_sound.get(self._clip_cache_key(p, session_key)):
+            title = f"NO SOUND — {title}"
+        self.now_playing_label.setText(title)
+
+    def _show_known_duration(self) -> None:
+        dur = self._clip_durations.get(self._clip_cache_key(self._current_clip), 0.0) if self._current_clip else 0.0
+        self._on_duration_changed(int(dur * 1000))
+
+    def _release_player(self) -> None:
+        """Close the clip file. Play opens it again."""
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.seek_slider.setValue(0)
+        self._show_known_duration()
 
     def _toggle_play(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         elif self._current_clip is not None:
-            if self.player.source().isEmpty():  # Closing to the tray releases the clip.
+            if self.player.source().isEmpty():
+                self._start_ms = self.seek_slider.value()
                 self.player.setSource(QUrl.fromLocalFile(str(self._current_clip)))
             self.player.play()
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and self._start_ms:
+            self.player.setPosition(self._start_ms)
+            self._start_ms = 0
 
     def _sync_player_view(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
@@ -3763,11 +3875,11 @@ class MainWindow(QMainWindow):
     def _on_position_changed(self, pos: int) -> None:
         if not self._seeking:
             self.seek_slider.setValue(pos)
-        self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.player.duration())}")
+        self.time_label.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _on_duration_changed(self, dur: int) -> None:
         self.seek_slider.setRange(0, dur)
-        self.time_label.setText(f"{_fmt_ms(self.player.position())} / {_fmt_ms(dur)}")
+        self.time_label.setText(f"{_fmt_ms(self.seek_slider.value())} / {_fmt_ms(dur)}")
 
     def _on_seek_start(self) -> None:
         self._seeking = True
@@ -3777,19 +3889,19 @@ class MainWindow(QMainWindow):
         self.player.setPosition(self.seek_slider.value())
 
     def _on_seek_moved(self, val: int) -> None:
-        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.player.duration())}")
+        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _on_seek_clicked(self, val: int) -> None:
         self.player.setPosition(val)
-        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.player.duration())}")
+        self.time_label.setText(f"{_fmt_ms(val)} / {_fmt_ms(self.seek_slider.maximum())}")
 
     def _seek_relative(self, delta_ms: int) -> None:
-        dur = self.player.duration()
+        dur = self.seek_slider.maximum()
         if dur <= 0:
             return
-        new_pos = max(0, min(dur, self.player.position() + delta_ms))
-        self.player.setPosition(new_pos)
+        new_pos = max(0, min(dur, self.seek_slider.value() + delta_ms))
         self.seek_slider.setValue(new_pos)
+        self._on_seek_clicked(new_pos)
 
     def _toggle_mute(self) -> None:
         self.vol_slider.setValue(self.cfg.player_volume if self.cfg.player_muted else 0)
@@ -3928,6 +4040,7 @@ class MainWindow(QMainWindow):
                     and thumb.resolve().is_relative_to(out_root)
                 ):
                     thumb.unlink(missing_ok=True)
+                self._clip_no_sound.pop(cache_key, None)
                 removed_dur = self._clip_durations.pop(cache_key, None)
                 if cache_key != target.name and target.name in self._clip_durations:
                     self._clip_durations.pop(target.name, None)
@@ -4138,6 +4251,10 @@ class MainWindow(QMainWindow):
         self._steam_banner_dismissed = True
         self.steam_banner.setVisible(False)
 
+    def _dismiss_notice(self) -> None:
+        self._warnings.clear()
+        self.notice_bar.setVisible(False)
+
     def _on_steam_field_edited(self, *_args) -> None:
         self._steam_form_dirty = True
         self.lbl_steam_feedback.clear()
@@ -4234,6 +4351,24 @@ class MainWindow(QMainWindow):
         mic_on = mode_on and self.cb_steam_mic.isChecked()
         self.cb_steam_mic_mono.setEnabled(mic_on)
         self.cb_steam_mic_agc.setEnabled(mic_on)
+        self._update_steam_cost_label()
+
+    def _update_steam_cost_label(self, *_args) -> None:
+        quality = self.cmb_steam_quality.currentData()
+        if self.cmb_steam_mode.currentData() != MODE_BACKGROUND or quality not in VALID_QUALITY_KEYS:
+            self.lbl_steam_cost.clear()
+            return
+        height = int(self.cmb_steam_height.currentData() or 0)
+        note = ""
+        if height == 0:  # Auto records at the game's own resolution
+            if self.cb_allow_hw_detect.isChecked():
+                hw = detect_hardware()
+                height = min(hw.screen_width, hw.screen_height)
+            else:
+                height = 1080
+                note = " at 1080p"
+        gb = self.sp_steam_minutes.value() / 60 * recording_gb_per_hour(quality, height)
+        self.lbl_steam_cost.setText(disk_use_label(gb) + note)
 
     def _steam_file_signature(self, acc: SteamAccount | None) -> tuple[str, int, int] | None:
         if acc is None:
@@ -4350,15 +4485,17 @@ class MainWindow(QMainWindow):
         existing: SteamGameRecordingSettings | None = None
         try:
             existing = read_game_recording_settings(acc.localconfig_path)
+            # Keep the sound source and clip codec the user already picked in the form
+            existing.audio_option = int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY)
+            existing.export_codec = int(self.cmb_steam_export_codec.currentData() or EXPORT_CODEC_DEFAULT)
         except Exception:
             existing = None
 
         rec_dir = self.ed_steam_rec_dir.text().strip() or str(acc.default_recordings_dir)
         hw = detect_hardware(rec_dir)
         rec, reason = recommend_steam_recording_settings(hw, existing=existing)
-        # Preserve any folder/audio edits the user already typed in the form
+        # Preserve any folder/mic edits the user already typed in the form
         rec.background_record_path = self.ed_steam_rec_dir.text().strip()
-        rec.audio_option = int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY)
         rec.record_mic = self.cb_steam_mic.isChecked()
         rec.force_mic_mono = self.cb_steam_mic_mono.isChecked()
         rec.mic_agc = self.cb_steam_mic_agc.isChecked()
@@ -4491,11 +4628,13 @@ class MainWindow(QMainWindow):
 
         # Update status pill for selected account
         if gr.is_recording_apex_in_background:
+            game_only = gr.audio_option == AUDIO_GAME_ONLY
             self.lbl_steam_status.setText(
                 f"Background ON — {gr.background_minutes} min · {gr.quality_short_label()} · "
-                f"{gr.height_short_label()} · {gr.max_fps} fps · {gr.effective_codec_label}"
+                f"{gr.height_short_label()} · {gr.max_fps} fps · {gr.effective_codec_label}\n"
+                f"{gr.audio_short_label()}{': Apex sound may be missing' if game_only else ''}"
             )
-            self.lbl_steam_status.setProperty("steamState", "ok")
+            self.lbl_steam_status.setProperty("steamState", "warn" if game_only else "ok")
         elif gr.mode == MODE_BACKGROUND and gr.apex_per_game_disabled:
             self.lbl_steam_status.setText("Apex Disabled Per-Game")
             self.lbl_steam_status.setProperty("steamState", "warn")
@@ -4685,6 +4824,11 @@ class MainWindow(QMainWindow):
         self._scan_pending = False
         if active:
             self.progress_wrap.setVisible(True)
+            if (
+                not self.player.source().isEmpty()
+                and self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+            ):
+                self._release_player()
         self.btn_pause_scan.setVisible(active)
         self.btn_stop_scan.setVisible(active)
         self.btn_clear_cache.setEnabled(not active)
@@ -4724,7 +4868,10 @@ class MainWindow(QMainWindow):
         thumb_p = self._clip_thumb_path(p, session_key)
         cache_key = self._clip_cache_key(p, session_key)
         duration = self._clip_durations.get(cache_key)
-        item = QListWidgetItem(_format_clip_label(p, duration, size_bytes=st.st_size, mtime=st.st_mtime))
+        no_sound = self._clip_no_sound.get(cache_key)
+        item = QListWidgetItem(
+            _format_clip_label(p, duration, size_bytes=st.st_size, mtime=st.st_mtime, no_sound=bool(no_sound))
+        )
         item.setData(Qt.ItemDataRole.UserRole, key)
         has_thumb = _is_cached_thumbnail(thumb_p)
         if has_thumb:
@@ -4745,7 +4892,7 @@ class MainWindow(QMainWindow):
             finally:
                 self._suppress_autoplay = False
             self._update_clip_actions_enabled()
-        if not has_thumb or duration is None:
+        if not has_thumb or duration is None or no_sound is None:
             self._enqueue_thumbs([(p, thumb_p, not has_thumb)])
 
     def _on_batch_finished(self, count: int, tags: list, message: str) -> None:
@@ -4772,6 +4919,20 @@ class MainWindow(QMainWindow):
                     5000,
                 )
 
+    def _show_tray_message(self, message: str) -> None:
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_message_opens_clips = False
+            self.tray.showMessage("Apex Clipper", message, self.app_icon, 10000)
+
     def _on_error(self, msg: str) -> None:
         if self.isVisible():
             QMessageBox.warning(self, "Apex Clipper", msg)
+        else:
+            self._show_tray_message(msg)
+
+    def _on_warning(self, kind: str, message: str) -> None:
+        self._warnings[kind] = message
+        self.lbl_notice.setText("\n".join(self._warnings.values()))
+        self.btn_notice_length.setVisible("lost_footage" in self._warnings)
+        self.notice_bar.setVisible(True)
+        self._show_tray_message(message)
