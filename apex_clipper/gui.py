@@ -1832,8 +1832,8 @@ class MainWindow(QMainWindow):
         self._thumb_queue: queue.Queue[tuple[int, Path, Path, float | None]] = queue.Queue()
         self._thumb_inflight: set[tuple[int, Path]] = set()
         self._failed_thumb_keys: set[str] = set()
-        self._clip_durations: dict[str, float] = {}
-        self._clip_no_sound: dict[str, bool] = {}
+        self._clip_durations = self._load_clip_durations(self._thumbs_dir() / "durations.json")
+        self._clip_no_sound = self._load_clip_no_sound(self._thumbs_dir() / "no_sound.json")
         self._pending_dur_save_dir: Path | None = None
         self._dur_save_timer = QTimer(self)
         self._dur_save_timer.setSingleShot(True)
@@ -3767,13 +3767,17 @@ class MainWindow(QMainWindow):
 
     def _set_star(self, key: str, starred: bool) -> OSError | None:
         """Returns what went wrong. Nothing has changed then."""
-        try:
-            if (key in self._stars) != starred:
+        if (key in self._stars) == starred:
+            return None
+        for wait in (0.05, 0.1, 0.15, 0.0):  # another program may have the list open for a moment
+            try:
                 self._stars.set_starred(key, starred)
-        except OSError as exc:
-            logger.warning("Could not save the star of %s: %s", key, exc)
-            return exc
-        return None
+                return None
+            except OSError as exc:
+                error = exc
+            time.sleep(wait)
+        logger.warning("Could not save the star of %s: %s", key, error)
+        return error
 
     def _on_star_clicked(self, item: ClipItem) -> None:
         error = self._set_star(self._clip_cache_key(item.clip.path, item.clip.session), not item.starred)
@@ -5030,6 +5034,8 @@ class MainWindow(QMainWindow):
     def _on_clip_saved(self, path_str: str, marks: list = ()) -> None:
         key = self._clip_cache_key(Path(path_str))
         self._clip_events[key] = marks
+        if self._clip_no_sound.pop(key, None) is not None:  # saved again, maybe with another length: look at it again
+            self._schedule_clip_durations_save(self._thumbs_dir())
         if not self._initial_ui_loaded:
             return
         p = Path(self.cfg.output_dir) / key  # spelled like the paths in the list
@@ -5047,7 +5053,7 @@ class MainWindow(QMainWindow):
         self._failed_thumb_keys.discard(str(p))
         saved_before = self._clip_items.get(str(p))
         self._show_new_clip(clip)
-        if saved_before is not None:  # the new file may have another length
+        if saved_before is not None:
             self._find_out_more(saved_before)
 
     def _show_new_clip(self, clip: Clip) -> None:
@@ -5069,7 +5075,12 @@ class MainWindow(QMainWindow):
         """The older clips of a fight are in the Recycle Bin already. The new clip takes over their star and the selection."""
         new_key, *old_keys = (self._clip_cache_key(Path(path)) for path in (new_path, *old_paths))
         if any(key in self._stars for key in old_keys):
-            self._set_star(new_key, True)
+            if self._set_star(new_key, True) is not None:
+                clip = Clip(Path(new_path), 0, 0, "")
+                self._on_warning(
+                    "star",
+                    f"A clip was saved again and lost its star: {clip.title}, {clip.when}. You can set it again on the Clips page.",
+                )
             for key in old_keys:
                 self._set_star(key, False)
         if not self._initial_ui_loaded:

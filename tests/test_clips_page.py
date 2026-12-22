@@ -283,6 +283,19 @@ class StarTests(PageTestCase):
         self.assertIn("the disk is full", self.warning.call_args.args[2])
         self.assertFalse(self.item(win, clip).starred)
 
+    def test_star_is_saved_although_another_program_reads_the_list_for_a_moment(self):
+        clip, other = self.many(2)
+        StarredClips(self.clips).set_starred(f"{NEW}/{other.name}", True)
+        win = self.window()
+        in_use = open(self.clips / "starred_clips.json", "rb")  # Windows replaces no open file
+        self.addCleanup(in_use.close)
+        self.spy(gui.time, "sleep", side_effect=lambda _sec: in_use.close())
+        self.click(win, clip, self.star(win, clip).center())
+        self.assertTrue(in_use.closed)
+        self.warning.assert_not_called()
+        self.assertTrue(self.item(win, clip).starred)
+        self.assertIn(f"{NEW}/{clip.name}", StarredClips(self.clips))
+
     def test_card_stays_when_its_star_is_taken_away(self):
         clips = self.many(3)
         win = self.window()
@@ -505,6 +518,30 @@ class PictureTests(PageTestCase):
         self.wait_for(lambda: not win._thumb_inflight)
         self.assertTrue(old.exists())
 
+    def test_new_length_of_a_clip_that_is_saved_again_is_never_missed(self):
+        clip = self.many(1, playable=True)[0]
+        QImage(64, 64, QImage.Format.Format_RGB32).save(str(self.picture(clip)))  # so everything about it is known
+
+        def save_again(win, sec):
+            self.wait_for(lambda: not win._thumb_inflight)
+            ffmpeg("-i", str(video()), "-t", str(sec), "-c", "copy", str(clip))
+            win._on_clip_saved(str(clip), [(1.0, "knock")])
+
+        win = self.window(pictures=True, show=False)
+        save_again(win, 5)  # while the app is in the tray
+        self.show(win)
+        self.wait_for(lambda: self.item(win, clip).length == "0:05")
+        save_again(win, 6)
+        win.refresh_clips()  # before the app has looked at the new file
+        self.wait_for(lambda: self.item(win, clip).length == "0:06")
+        for sec in (7, 8):
+            self.choose(win, "Wipes")
+            save_again(win, sec)  # while the filter hides it
+            if sec == 8:
+                win.shutdown_for_quit()
+                win = self.window(pictures=True)
+            self.choose(win, "All")
+            self.wait_for(lambda: self.item(win, clip).length == f"0:0{sec}")
 
     def test_clip_that_is_saved_again_is_looked_at_again(self):
         clip = self.many(1)[0]  # cannot be read
@@ -813,12 +850,14 @@ class ReplacedCopiesTests(PageTestCase):
         self.new = self.clips / NEW / "apex_20261221_220611_09m58s_2knocks.mp4"
         self.old_key, self.new_key = f"{NEW}/{self.old.name}", f"{NEW}/{self.new.name}"
 
-    def scan(self, win):
-        """What the scan does: save the new clip, move the older one to the Recycle Bin, and tell the window."""
+    def scan(self, win, *older):
+        """What the scan does: save the new clip, move the older ones to the Recycle Bin, and tell the window."""
+        older = older or (self.old,)
         self.add(self.new.name, NEW)
         win.worker.clip_saved.emit(str(self.new), [(3.0, "knock")])
-        self.old.unlink()
-        win.worker.copies_replaced.emit(str(self.new), [str(self.old)])
+        for path in older:
+            path.unlink()
+        win.worker.copies_replaced.emit(str(self.new), [str(path) for path in older])
 
     def test_new_clip_takes_over_star_and_selection(self):
         win = self.window()
@@ -834,6 +873,41 @@ class ReplacedCopiesTests(PageTestCase):
         self.assertEqual((self.new_key in stars, self.old_key in stars), (True, False))
         self.assertEqual((win.clip_count_label.text(), win.cmb_clip_session.count()), ("Clips (2)", 2))
         play.assert_not_called()
+
+    def test_one_new_clip_takes_the_place_of_two(self):
+        second = self.add("apex_20261221_220611_10m20s_knock.mp4", NEW)
+        win = self.window()
+        win._on_star_clicked(self.item(win, second))
+        win._select_clip(self.item(win, second))
+        self.scan(win, self.old, second)
+        self.assertEqual((self.names(win), win._current_clip), ([self.other.name, self.new.name], self.new))
+        self.assertEqual(win.clip_count_label.text(), "Clips (2)")
+        self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key])
+
+    def test_star_is_passed_on_although_another_program_reads_the_list_for_a_moment(self):
+        win = self.window()
+        win._on_star_clicked(self.item(win, self.old))
+        in_use = open(self.clips / "starred_clips.json", "rb")  # Windows replaces no open file
+        self.addCleanup(in_use.close)
+        self.spy(gui.time, "sleep", side_effect=lambda _sec: in_use.close())
+        self.scan(win)
+        self.assertTrue(in_use.closed)
+        self.assertTrue(self.item(win, self.new).starred)
+        self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key])
+        self.assertFalse(win.notice_bar.isVisible())
+
+    def test_player_is_told_when_a_star_is_lost(self):
+        StarredClips(self.clips).set_starred(self.old_key, True)
+        self.spy(gui.time, "sleep")
+        win = self.window(show=False)  # in the tray
+        with open(self.clips / "starred_clips.json", "rb"):
+            self.scan(win)
+        self.show(win)
+        self.assertTrue(win.notice_bar.isVisible())
+        when = when_text(recording_start(NEW) + timedelta(minutes=9, seconds=58))
+        self.assertIn(f"lost its star: 2 knocks, {when}.", win.lbl_notice.text())
+        self.warning.assert_not_called()  # no window, there may be a game on the screen
+
 
     def test_other_selection_and_missing_star_stay_as_they_are(self):
         win = self.window()
