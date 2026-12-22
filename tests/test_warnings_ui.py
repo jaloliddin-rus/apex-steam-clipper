@@ -159,6 +159,19 @@ class WarningsUiTests(unittest.TestCase):
         win.btn_play.click()
         self.wait_for(lambda: win.player.playbackState() == PLAYING)
 
+    def test_error_in_the_last_moment_does_not_hold_up_the_closing(self):
+        win = self.window()
+        win.show()
+
+        def run(worker):  # a recording has failed, and then the player quits
+            worker._wake_event.wait(60)
+            worker.error_occurred.emit("The disk is full.")
+
+        with patch.object(gui.WatcherWorker, "run", run):
+            win.worker.start()
+            win.shutdown_for_quit()
+        self.dialog.assert_not_called()
+
     def test_clicked_clip_plays_and_seek_before_first_play_is_kept(self):
         first = self.add_clip("loud", "a.mp4")
         second = self.add_clip("loud", "b.mp4")

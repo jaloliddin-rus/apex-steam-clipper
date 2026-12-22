@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import itertools
 import logging
 import math
 import os
@@ -1333,6 +1334,14 @@ def grab_region(
     return min(frames, key=lambda f: abs(f[0] - rel_t))[1] if frames else None
 
 
+def clip_names(path: Path) -> Iterator[Path]:
+    """This path, then <name>_new.mp4, <name>_new2.mp4 and so on, for a clip that must not replace an older one."""
+    yield path
+    stem = re.sub(r"_new\d*$", "", path.stem)
+    for n in itertools.count(1):
+        yield path.with_name(f"{stem}_new{n if n > 1 else ''}.mp4")
+
+
 def export_clip(
     session: SteamSession,
     start_sec: float,
@@ -1343,8 +1352,8 @@ def export_clip(
 ) -> Path | None:
     """Losslessly cut [start_sec, end_sec] from Steam .m4s chunks into an MP4 file.
 
-    Chunks that Steam deleted in the meantime are left out. The returned path is <name>_new.mp4 if an older,
-    different clip with that name is open in a player.
+    Chunks that Steam deleted in the meantime are left out. The returned path has another name (see clip_names)
+    if an older, different clip with that name is open in a player.
     """
     total_chunks = len(session.video_chunks)
     if total_chunks == 0:
@@ -1451,8 +1460,9 @@ def export_clip(
                 # Windows refuses this while the old clip is open, for example in the app's own player.
                 if not output_path.exists():
                     raise
-                if part_path.stat().st_size != output_path.stat().st_size:
-                    output_path = output_path.with_name(f"{output_path.stem}_new.mp4")
+                size = part_path.stat().st_size
+                output_path = next(p for p in clip_names(output_path) if not p.exists() or p.stat().st_size == size)
+                if not output_path.exists():
                     os.replace(part_path, output_path)
     finally:
         part_path.unlink(missing_ok=True)

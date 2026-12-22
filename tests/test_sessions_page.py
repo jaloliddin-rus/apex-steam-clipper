@@ -404,6 +404,45 @@ class OlderCopiesTests(ScanCase):
         self.manual(self.worker(), FakeDetector((22, "assist"), fight[1]), self.record(), force=True)  # another label is enough
         self.assertNotIn(old, self.clips())
 
+    def test_something_new_beside_a_missed_knock_does_not_count_for_it(self) -> None:
+        """Else the assist would count for the knock, and the elimination for the assist."""
+        self.manual(self.worker(), FakeDetector((23, "knock"), (27, "assist")), self.record())
+        self.cfg.pre_sec = 5.0  # the new clip begins at 21 s, so it shows the knock without knowing it
+        self.manual(self.worker(), FakeDetector((27, "assist"), (30, "elimination")), self.record(), force=True)
+        self.assertEqual(self.clips(), {"00m17s_knock_assist": 15, "00m22s_elim_assist": 12})
+        clip = self.folder / f"{self.CLIP}00m17s_knock_assist.mp4"
+        for old, new, there in (((19, 22), (21, 24), True), ((21, 24), (19, 22), True), ((19, 22), (22, 27), False)):
+            with self.subTest(old=old, new=new):  # Turbo sees the same event up to 3 seconds later
+                self.assertEqual(worker._is_all_there([(sec, sec) for sec in old], True, [(clip, 0, 60, list(new))]), there)
+
+    def test_clip_with_the_same_name_but_other_knocks_in_it_is_not_overwritten(self) -> None:
+        """Each scan misses other knocks, but all clips start at the same second and show "2 knocks"."""
+        self.cfg.merge_gap = 25.0
+        name = "00m06s_2knocks"
+
+        def scan(*knocks: int) -> dict[str, float]:
+            self.manual(self.worker(), FakeDetector(*((sec, "knock") for sec in knocks)), self.record(), force=True)
+            return self.clips()
+
+        self.assertEqual(scan(12, 28), {name: 27})
+        both = {name: 27, f"{name}_new": 18}
+        self.assertEqual(scan(12, 20), both)
+        self.assertEqual(self.marks(), {name: [(6.0, "knock"), (22.0, "knock")], f"{name}_new": [(6.0, "knock"), (14.0, "knock")]})
+        self.assertEqual(scan(12, 28), both)
+        self.assertEqual(scan(12, 20), both)
+        self.assertEqual(scan(12, 36), both | {f"{name}_new2": 33})
+        self.assertEqual(scan(12, 22), {name: 27, f"{name}_new2": 33, f"{name}_new3": 21})  # it can be the knock at 20 s
+        self.assertEqual(scan(12, 20, 28, 36), {"00m06s_4knocks": 33})
+        self.assertEqual(self.batches, [(1, "1 clip saved. 3 older copies went to the Recycle Bin.")])
+
+    def test_clip_with_the_same_name_goes_to_the_recycle_bin_if_nobody_knows_what_is_in_it(self) -> None:
+        for seconds, clips in ((9.0, {"00m15s_knock_new": 9}), (12.0, {"00m15s_knock": 12, "00m15s_knock_new": 9})):
+            with self.subTest(seconds=seconds):  # the longer one may show something that the new one does not
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.older("00m15s_knock", seconds)
+                self.manual(self.worker(), FakeDetector((21, "knock")), self.record(), force=True)
+                self.assertEqual(self.clips(), clips)
+
     def test_clip_that_was_saved_without_its_start_stays(self) -> None:
         """Its file begins later than its name says, so everything in it seems to happen too early."""
         self.record()
@@ -715,6 +754,13 @@ class SessionsTabTests(WindowCase):
         for index in (1, 2):  # with the arrow keys through the tabs
             QTest.keyClick(bar, Qt.Key.Key_Right)
             self.assertEqual((win.tabs.currentIndex(), self.app.focusWidget()), (index, bar))
+
+    def test_table_has_the_keys_when_the_tray_opens_the_tab_for_the_first_time(self) -> None:
+        self.record(self.A)
+        win = self.window(defer_initial_load=True)
+        self.tray_action(win, "Open Sessions").trigger()
+        self.assertTrue(QTest.qWaitForWindowActive(win, 60_000))
+        self.assertIs(self.app.focusWidget(), win.session_table)
 
     def test_tab_key_leaves_the_table(self) -> None:
         self.record(self.A)

@@ -31,7 +31,7 @@ from apex_clipper.steam import (
 logger = logging.getLogger("apex_clipper")
 _NO_FOLDER = "Recordings folder not found. Steam makes it when it records, or choose another one in Settings."
 # The names that the app gives its clips. A clip that the player copied, edited or renamed never counts as an older copy.
-_OWN_NAME_RE = re.compile(r"apex_[\w-]+?_\d+m\d\ds(?:_\d*(?:wipe|knock|elim|assist)s?)+(?:_new)?\.mp4")
+_OWN_NAME_RE = re.compile(r"apex_[\w-]+?_\d+m\d\ds(?:_\d*(?:wipe|knock|elim|assist)s?)+(?:_new\d*)?\.mp4")
 # The times in these two count from the start of the recording, as in the names.
 # The clips that were there before a scan: file -> (recording, earliest and latest time of each event in the clip,
 # False if the app does not know when something happens in it: then it is one event that takes the whole clip).
@@ -119,13 +119,15 @@ def _is_all_there(events: list[tuple[float, float]], known: bool, new_clips: lis
     if not known:
         return all(any(start <= early and late <= end for _, start, end, _ in there) for early, late in events)
     left = sorted((sec, start, end) for _, start, end, found in there for sec in found)
-    for early, late in sorted(events):
-        # Turbo looks only every 3 seconds, so the same event can have another time.
-        same = next((e for e in left if early - 4.0 <= e[0] <= late + 4.0 and e[1] <= early and late <= e[2]), None)
-        if same is None:
-            return False
-        left.remove(same)
-    return True
+    missing = sorted(events)
+    # First what is at the same second. Then what is close: Turbo looks only every 3 seconds, so it sees an event later.
+    for reach in (0.5, 4.0):
+        for early, late in list(missing):
+            same = next((e for e in left if early - reach <= e[0] <= late + reach and e[1] <= early and late <= e[2]), None)
+            if same:
+                left.remove(same)
+                missing.remove((early, late))
+    return not missing
 
 
 class WatcherWorker(QThread):

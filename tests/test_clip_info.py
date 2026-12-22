@@ -15,6 +15,7 @@ class ClipInfoTests(unittest.TestCase):
             ("apex_20261218_224654_100m03s_3knocks_3elims_2assists", "20261218_224654", 6003.0,
              {"knock": 3, "elimination": 3, "assist": 2}, "3 knocks + 3 elims + 2 assists", 14),
             ("apex_20261217_143012_2_00m16s_2wipe_new.mp4", "20261217_143012_2", 16.0, {"squad_wipe": 2}, "2 squad wipes", 8),
+            ("apex_20261217_143012_00m16s_2wipe_new2.mp4", "20261217_143012", 16.0, {"squad_wipe": 2}, "2 squad wipes", 8),
             ("apex_20261217_143012_00m16s_assist.mp4", "20261217_143012", 16.0, {"assist": 1}, "Assist", 1),
             ("apex_20261217_143012_00m16s_highlight.mp4", "20261217_143012", 16.0, {}, "Highlight", 0),
         ):

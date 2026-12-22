@@ -1007,6 +1007,22 @@ class ReplacedCopiesTests(PageTestCase):
         self.assertTrue(self.item(win, self.new).starred)
         self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key])
 
+    def test_star_is_passed_on_although_the_list_cannot_be_read_in_that_moment(self):
+        for key in (self.old_key, other_key := f"{NEW}/{self.other.name}"):
+            StarredClips(self.clips).set_starred(key, True)
+        win = self.window()
+        real, busy = StarredClips._read, [PermissionError("open in another program")]
+
+        def read(stars):
+            if busy:
+                raise busy.pop()
+            return real(stars)
+
+        with patch.object(StarredClips, "_read", read):
+            self.scan(win)
+        self.assertEqual([self.item(win, clip).starred for clip in (self.new, self.other)], [True, True])
+        self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key, other_key])
+
     def test_star_is_passed_on_if_the_app_is_closed_in_that_moment(self):
         StarredClips(self.clips).set_starred(self.old_key, True)
         win = self.window()

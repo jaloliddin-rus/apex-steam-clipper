@@ -3191,6 +3191,7 @@ class MainWindow(QMainWindow):
     def _open_sessions_from_tray(self) -> None:
         self._open_sessions_tab()
         self.restore_window()  # fills the table if the window was closed
+        self.session_table.setFocus()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -5359,8 +5360,8 @@ class MainWindow(QMainWindow):
     def _on_copies_replaced(self, new_path: str, old_paths: list) -> None:
         """The older clips of a fight are in the Recycle Bin already. The new clip takes over their star and the selection."""
         new_key, *old_keys = (self._clip_cache_key(Path(path)) for path in (new_path, *old_paths))
-        self._stars = StarredClips(Path(self.cfg.output_dir))  # it could have been unreadable before
-        if any(key in self._stars for key in old_keys):
+        stars = StarredClips(Path(self.cfg.output_dir))  # one of the two may not have been readable
+        if any(key in self._stars or key in stars for key in old_keys):
             if self._set_star(new_key, True) is not None:
                 clip = Clip(Path(new_path), 0, 0, "")
                 self._on_warning(
@@ -5408,6 +5409,8 @@ class MainWindow(QMainWindow):
             self.tray.showMessage("Apex Clipper", message, self.app_icon, 10000)
 
     def _on_error(self, msg: str) -> None:
+        if self._quitting:
+            return  # a message box would hold up the closing
         if self.isVisible():
             QMessageBox.warning(self, "Apex Clipper", msg)
         else:

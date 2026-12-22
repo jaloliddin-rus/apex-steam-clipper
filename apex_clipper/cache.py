@@ -68,7 +68,10 @@ class SessionCache:
             self._entries.clear()
             if not isinstance(raw, dict):
                 return
-            self.clip_events = _read_clip_events(raw.pop(_CLIP_EVENTS, None))
+            marks = raw.pop(_CLIP_EVENTS, None)
+            # Versions up to 0.1.1 do not write this list, and if they find it, they turn it into a recording.
+            by_old_version = not isinstance(marks, dict) or "session_id" in marks
+            self.clip_events = {} if by_old_version else _read_clip_events(marks)
             for sid, val in raw.items():
                 if isinstance(val, int) and not isinstance(val, bool):
                     # Migrate legacy {session_id: last_chunk_num} format cleanly
@@ -94,13 +97,12 @@ class SessionCache:
                         )
                     except (TypeError, ValueError):
                         continue
-            for entry in self._entries.values():
-                self._find_events_of_old_clips(entry)
+            if by_old_version:  # only then: later scans may count from another start
+                for entry in self._entries.values():
+                    self._find_events_of_old_clips(entry)
 
     def _find_events_of_old_clips(self, entry: CachedSession) -> None:
         """Versions up to 0.1.1 kept only the event times of the whole recording, counted like the names of its clips."""
-        if all(file in self.clip_events for file in entry.clip_files):
-            return
         clips = [(info.name_sec // CHUNK_SEC * CHUNK_SEC, file, info.counts)
                  for file in entry.clip_files if (info := parse_clip_name(file.rsplit("/", 1)[-1]))
                  and (info.start_sec != info.name_sec or not 0 < entry.total_chunks < entry.last_chunk_num)]
@@ -108,15 +110,14 @@ class SessionCache:
         for i, (start, file, counts) in enumerate(clips):
             end = clips[i + 1][0] if i + 1 < len(clips) else float("inf")
             marks = [(ev["time_sec"] - start, ev["kind"]) for ev in entry.events if start <= ev["time_sec"] < end]
-            if file not in self.clip_events and Counter(kind for _, kind in marks) == counts:  # else better none than wrong
+            if Counter(kind for _, kind in marks) == counts:  # else better none than wrong
                 self.clip_events[file] = marks
 
     def save(self) -> None:
         with _CACHE_LOCK:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             payload: dict = {sid: asdict(entry) for sid, entry in sorted(self._entries.items())}
-            if self.clip_events:
-                payload[_CLIP_EVENTS] = self.clip_events
+            payload[_CLIP_EVENTS] = self.clip_events
             write_text_atomic(self.path, json.dumps(payload, indent=2))
 
     def get(self, session_id: str) -> CachedSession | None:
@@ -210,7 +211,10 @@ class SessionCache:
             for sid, entry in other._entries.items():
                 if entry.last_chunk_num > self.last_chunk(sid):
                     self._entries[sid] = entry
-            self.clip_events = other.clip_events | self.clip_events
+            for file, marks in other.clip_events.items():
+                sizes = {path.stat().st_size for path in (self.output_dir / file, other.output_dir / file) if path.exists()}
+                if len(sizes) < 2:  # else both folders have a clip with this name, but not the same one
+                    self.clip_events.setdefault(file, marks)
             self.save()
 
 

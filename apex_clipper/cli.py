@@ -26,6 +26,7 @@ from apex_clipper.steam import (
     APEX_APP_ID,
     SessionDeletedError,
     SteamSession,
+    clip_names,
     discover_sessions,
     export_clip,
     grab_region,
@@ -91,6 +92,11 @@ def _is_spectated(session: SteamSession, t_sec: float) -> bool:
     return strip is not None and is_spectating(strip)
 
 
+def _same_events(one: list[tuple[float, str]], other: list[tuple[float, str]]) -> bool:
+    """Does something happen at the same seconds in two clips? Then one can be written over the other."""
+    return len(one) == len(other) and all(abs(a - b) <= 0.5 for (a, _), (b, _) in zip(sorted(one), sorted(other)))
+
+
 def scan_session(
     session: SteamSession,
     output_dir: Path,
@@ -114,10 +120,12 @@ def scan_session(
     on_clip_saved: Callable[[ClipWindow, Path], None] | None = None,
     on_clip_lost: Callable[[ClipWindow], None] | None = None,
     on_checkpoint: Callable[[int, list[tuple[ClipWindow, Path | None]]], None] | None = None,
+    older_marks: Callable[[Path], list[tuple[float, str]]] | None = None,
 ) -> list[tuple[ClipWindow, Path | None]] | None:
     """Scan video_chunks[start_chunk_index:] and save a clip of every fight. Returns None if it was interrupted.
 
     After every block, on_checkpoint gets the last chunk that never needs scanning again and the block's results.
+    older_marks tells what happens in a clip that is there already, as in ClipWindow.marks.
     Raises SessionDeletedError if Steam deletes the whole recording in the meantime.
     """
     t0 = time.perf_counter()
@@ -265,10 +273,14 @@ def scan_session(
                 if on_clip_lost is not None:
                     on_clip_lost(win)
                 continue
-            # An older file with this name is kept if Steam has deleted the first seconds since then.
-            existed = out_path.exists()
             too_late = wanted_start < 0 < session.deleted_head_sec
             first = session.chunk_index_for_time(win.start_sec)
+            if older_marks is not None and not too_late:
+                # The same number of knocks does not mean the same knocks. A clip that shows other ones is not overwritten.
+                marks = replace(win, start_sec=session.chunk_start_sec(first)).marks
+                out_path = next(p for p in clip_names(out_path) if not p.exists() or _same_events(older_marks(p), marks))
+            # An older file with this name is kept if Steam has deleted the first seconds since then.
+            existed = out_path.exists()
             there = next((i for i in range(first, total_chunks) if existed or session.video_chunks[i][1].exists()), first)
             if too_late and existed:
                 exported: Path | None = out_path
@@ -352,6 +364,7 @@ def scan_and_record(
         start_chunk_index=0 if force else cache.resume_index(session),
         speed_mode=speed_mode,
         on_checkpoint=on_checkpoint if record else None,
+        older_marks=lambda path: cache.clip_events.get(f"{path.parent.name}/{path.name}", []),
         **options,
     )
     if at_end and res is not None and done_through is not None:

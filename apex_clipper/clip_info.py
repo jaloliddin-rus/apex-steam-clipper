@@ -3,7 +3,7 @@
 A clip is named apex_20261221_220611_c02499_46m10s_wipe_2knocks_elim.mp4: start of the recording (Steam's names hold
 UTC), number of the clip's first chunk (only from older versions, when Steam had already deleted the start of the
 recording), place in the recording, and what happens in it. "_new" at the end means that an older clip with that name
-was open in a player.
+was open in a player or shows something else.
 """
 from __future__ import annotations
 

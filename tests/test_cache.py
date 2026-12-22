@@ -106,6 +106,27 @@ class ClipEventsTests(unittest.TestCase):
                 path.write_text(json.dumps(history), encoding="utf-8")
                 self.assertEqual(SessionCache(self.out).clip_events, {file: [(16.0, "knock")]} if known else {})
 
+    def test_events_are_not_worked_out_again_after_a_new_scan(self):
+        """A new scan counts from what Steam has left by then, so its events could look like those of an old clip."""
+        clip = self.FOLDER + "apex_20261220_002509_00m38s_knock.mp4"
+        self.old_history([(23.0, "knock")], [clip])  # Steam had deleted the first 30 s, so it really is at 53 s
+        self.assertEqual(SessionCache(self.out).clip_events, {})
+        SessionCache(self.out).save()
+        path = self.out / ".clipper_state.json"
+        history = json.loads(path.read_text(encoding="utf-8"))
+        history[self.SID]["events"].append({"time_sec": 47.0, "kind": "knock"})
+        path.write_text(json.dumps(history), encoding="utf-8")
+        self.assertEqual(SessionCache(self.out).clip_events, {})
+
+    def test_events_are_worked_out_again_if_an_old_version_was_used_in_between(self):
+        clip = self.FOLDER + "apex_20261220_002509_00m16s_knock.mp4"
+        self.old_history([(31.0, "knock")], [clip])
+        path = self.out / ".clipper_state.json"
+        history = json.loads(path.read_text(encoding="utf-8"))
+        history["clip_events"] = {"session_id": "clip_events", "last_chunk_num": -1, "events": [], "clip_files": []}
+        path.write_text(json.dumps(history), encoding="utf-8")  # the old version took the list for a recording
+        self.assertEqual(SessionCache(self.out).clip_events, {clip: [(16.0, "knock")]})
+
     def test_events_of_clips_outlive_their_recording(self):
         clip = self.FOLDER + "apex_20261220_002509_00m16s_knock.mp4"
         for forget in (lambda c: c.remove(self.SID), lambda c: c.clear()):
@@ -141,6 +162,20 @@ class ClipEventsTests(unittest.TestCase):
         self.assertEqual([cache.last_chunk(sid) for sid in "abc"], [10, 30, 5])
         self.assertEqual(cache.clip_events, {"x.mp4": [(1.0, "knock")]})
         self.assertEqual(cache.status(session), "new")
+
+    def test_events_are_not_taken_over_for_another_clip_with_the_same_name(self):
+        """The player goes back to a folder that he used before. Steam deleted something in the meantime."""
+        old, new = self.out / "old", self.out / "new"
+        files = {"moved.mp4": (None, b"12"), "copied.mp4": (b"12", b"12"), "other.mp4": (b"1", b"12"), "stays.mp4": (b"1", None)}
+        for folder, i in ((old, 0), (new, 1)):
+            folder.mkdir()
+            for name, contents in files.items():
+                if contents[i] is not None:
+                    (folder / name).write_bytes(contents[i])
+        history = {"clip_events": {name: [[1, "knock"]] for name in files}}
+        (old / ".clipper_state.json").write_text(json.dumps(history), encoding="utf-8")
+        SessionCache(new).take_over(old)
+        self.assertEqual(sorted(SessionCache(new).clip_events), ["copied.mp4", "moved.mp4", "stays.mp4"])
 
 
 class StarredClipsTests(unittest.TestCase):

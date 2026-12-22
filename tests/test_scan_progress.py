@@ -463,9 +463,10 @@ class ClipFileTests(ScanTestCase):
         self.assertEqual(export_clip(sess, 9.0, 21.0, target), target)
         with open(target, "rb"):
             self.assertEqual(export_clip(sess, 9.0, 21.0, target), target)
-            new = export_clip(sess, 9.0, 30.0, target)
-        self.assertEqual(new, self.out / "clip_new.mp4")
-        self.assertEqual({p.name: round(probe_mp4_duration_fast(p)) for p in self.out.iterdir()}, {"clip.mp4": 12, "clip_new.mp4": 21})
+            new = [export_clip(sess, 9.0, end, target).name for end in (30.0, 30.0, 24.0)]
+        self.assertEqual(new, ["clip_new.mp4", "clip_new.mp4", "clip_new2.mp4"])  # an older one is never overwritten then
+        lengths = {p.name: round(probe_mp4_duration_fast(p)) for p in self.out.iterdir()}
+        self.assertEqual(lengths, {"clip.mp4": 12, "clip_new.mp4": 21, "clip_new2.mp4": 15})
 
     def test_saved_steam_clip_keeps_its_own_id(self) -> None:
         inner = self.record().folder
