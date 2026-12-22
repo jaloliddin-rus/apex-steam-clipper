@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/fc33b7e6-f4ac-4337-9b9d-0adde30d9db9
 - **Opt-In Local Hardware Auto-Tuning:** Off by default. If you allow it, the app checks your GPU, CPU threads, RAM, display, and free disk space **in memory only** (never saved to files or sent anywhere) to suggest optimal decode and Steam recording defaults.
 - **Built-In HEVC / H.264 Clip Player:** Browse clip thumbnails, play both H.264 and H.265/HEVC clips natively (`Space` to play/pause, `Left`/`Right` to seek 5s, click-to-seek, remembered volume/mute), reveal in Explorer, or send to the Recycle Bin.
 - **Light & Dark Themes:** Switch themes anytime from the header bar; your preference is saved automatically.
-- **Safe Steam Game Recording Controls:** View and configure Steam's recording mode, length, quality, resolution, FPS, GPU hardware encoding, **H.265 / H.264** codec, audio source, microphone, and folder right inside the app. Edits stay strictly locked until Steam completely exits and releases `localconfig.vdf`, and an automatic timestamped backup (up to 10 per account) is saved before every write.
+- **Safe Steam Game Recording Controls:** View and configure Steam's recording mode, length, quality, resolution, FPS, GPU hardware encoding, **H.265 / H.264** codec, audio source, microphone, and folder right inside the app. Edits stay strictly locked until Steam completely exits and releases `localconfig.vdf`, and an automatic timestamped backup of these settings (up to 10 per account) is saved before every write.
 
 ---
 
@@ -105,7 +105,9 @@ No Python installation is required for the standalone Windows download.
   - `%APPDATA%\ApexClipper\config.json` — app settings
   - `%APPDATA%\ApexClipper\apex_clipper.lock` — single-instance lock
   - `%APPDATA%\ApexClipper\logs\apex_clipper.log` (and `.1`–`.3`) — rotating troubleshooting logs
-  - `%APPDATA%\ApexClipper\steam_backups\` — automatic backups of your Steam recording settings (`recording_settings_*`). **Private, do not share:** files named `localconfig_*` come from version 0.1.1 or older. They are full copies of Steam's settings file, including Steam authorization data and friends' names. You can delete them
+  - `%APPDATA%\ApexClipper\steam_backups\` — automatic backups, made before the app changes Steam's recording settings:
+    - `recording_settings_*` holds only the recording settings. It can show folder paths, which may include your Windows user name. **Never copy it over `localconfig.vdf`:** that would wipe your other Steam settings. To undo a change, close Steam, then replace the `GameRecording` and `GameStream` sections in `localconfig.vdf` with the ones from the backup. If the backup has no such section, remove it from `localconfig.vdf`.
+    - `localconfig_*` comes from version 0.1.1 or older. **Private, do not share:** it is a full copy of Steam's settings file, including Steam authorization data and friends' names. You can delete these files. The app does not delete them for you.
   - Inside your Exported Clips folder: per-session subfolders (for example, `2026-12-17_14-30-12/`) containing exported `.mp4` clips, plus `.thumbs/` preview images, `durations.json` and `no_sound.json`, and `.clipper_state.json` in the main folder (stores only chunk progress and event timestamps/types — never opponent gamer tags)
   - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
 

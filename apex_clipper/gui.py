@@ -2681,7 +2681,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(act_row)
 
         caveat = QLabel(
-            "Safety: Changes only write to localconfig.vdf while Steam is completely closed, save a backup first, "
+            "Safety: Changes only write to localconfig.vdf while Steam is completely closed, save a backup of the recording settings first, "
             "and take effect on next Steam launch. Changing the folder applies to new recordings (existing files are not moved)."
         )
         caveat.setObjectName("MutedHint")

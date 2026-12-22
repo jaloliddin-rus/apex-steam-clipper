@@ -217,6 +217,12 @@ class AuditRegressionTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 tp = Path(tmp)
                 bdir = tp / "backups"
+                bdir.mkdir()
+                old_full_copy = bdir / "localconfig_10000001_20260101_010000.vdf.bak"
+                other_account = bdir / "recording_settings_20000002_20260101_010000.vdf.bak"
+                for path in (old_full_copy, other_account):
+                    path.touch()
+                    os.utime(path, (1, 1))
                 lc = tp / "localconfig.vdf"
                 crlf_raw = '"UserLocalConfigStore"\r\n{\r\n\t"Broadcast"\r\n\t{\r\n\t\t"Permissions"\t\t"1"\r\n\t}\r\n}\r\n'
                 lc.write_bytes(crlf_raw.encode("utf-8"))
@@ -230,7 +236,8 @@ class AuditRegressionTests(unittest.TestCase):
                         backup_dir=bdir,
                     )
                 self.assertIn(b"\r\n", lc.read_bytes())
-                self.assertEqual(len(list(bdir.iterdir())), 10)
+                self.assertEqual(len(list(bdir.glob("recording_settings_10000001_*.vdf.bak"))), 10)
+                self.assertTrue(old_full_copy.exists() and other_account.exists())  # only the player deletes these
 
                 # Non-UTF-8 bytes in localconfig.vdf must raise VdfParseError cleanly
                 lc.write_bytes(b'"UserLocalConfigStore"\r\n{\r\n\t"Bad"\t\t"\xff\xfe"\r\n}\r\n')

@@ -73,6 +73,8 @@ SAMPLE_LOCALCONFIG_NO_GR = '''"UserLocalConfigStore"
 }
 '''
 
+BACKUP_NOTE = "// Only the recording settings. Do not copy this file over localconfig.vdf."
+
 SAMPLE_LOGINUSERS = '''"users"
 {
 \t"76561197970265729"
@@ -301,7 +303,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 sc.is_steam_running = lambda: False
                 backup_path = sc.write_game_recording_settings(acc, target, backup_dir=bdir)
                 self.assertTrue(backup_path.is_file())
-                self.assertEqual(backup_path.read_text(encoding="utf-8"), '"UserLocalConfigStore"\n{\n}\n')  # nothing set before
+                self.assertEqual(backup_path.read_text(encoding="utf-8"), BACKUP_NOTE + '\n"UserLocalConfigStore"\n{\n}\n')  # nothing set before
                 after = sc.read_game_recording_settings(lc)
                 self.assertEqual(after.mode, sc.MODE_BACKGROUND)
                 self.assertEqual(after.background_minutes, 45)
@@ -323,10 +325,18 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                     )
                 saved = backup.read_bytes().decode()
                 recording = original[original.index('\t"GameRecording"') : original.index('\t"SharedAuth"')]
-                self.assertEqual(saved, f'"UserLocalConfigStore"{eol}{{{eol}{recording}{stream.replace(chr(10), eol)}}}{eol}')
+                self.assertEqual(
+                    saved, f'{BACKUP_NOTE}{eol}"UserLocalConfigStore"{eol}{{{eol}{recording}{stream.replace(chr(10), eol)}}}{eol}'
+                )
                 self.assertEqual(sc.read_game_recording_from_text(saved), sc.read_game_recording_from_text(original))
                 self.assertIn("secret-login", lc.read_bytes().decode())  # the real file keeps everything
                 self.assertFalse(backup.name.startswith("localconfig"))
+
+    def test_errors_about_a_damaged_steam_file_do_not_quote_it(self) -> None:
+        for damaged in ('"AuthData" { "secret-login" }', '"AuthData" { "a" "b" } "secret-login"'):
+            with self.subTest(damaged=damaged), self.assertRaises(sc.VdfParseError) as caught:
+                sc.read_game_recording_from_text(damaged)
+            self.assertNotIn("secret-login", str(caught.exception))  # the message goes to the log
 
     @unittest.skipUnless(sys.platform == "win32", "Windows process list")
     def test_steam_process_list_error_blocks_edits(self) -> None:
@@ -366,7 +376,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), original if restart else original + b"\r\n")
                 self.assertEqual(list(root.glob(".localconfig_*.tmp")), [])
                 backup, = (root / "backups").glob("*.bak")
-                self.assertEqual(backup.read_bytes(), b'"UserLocalConfigStore"\n{\n}\n')
+                self.assertEqual(backup.read_bytes().decode(), BACKUP_NOTE + '\n"UserLocalConfigStore"\n{\n}\n')
 
     def test_list_steam_accounts_multi_account_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -632,7 +632,7 @@ def _parse_vdf_block(
         key_tok = tok
         idx += 1
         if idx >= n:
-            raise VdfParseError(f"Unexpected EOF after key '{key_tok.value}'")
+            raise VdfParseError(f"Unexpected EOF after key at offset {key_tok.start}")
         nxt = tokens[idx]
         if nxt.kind == "LBRACE":
             brace_open = nxt.start
@@ -660,7 +660,7 @@ def _parse_vdf_block(
             )
             idx += 1
         else:
-            raise VdfParseError(f"Unexpected token '{nxt.value}' after key '{key_tok.value}'")
+            raise VdfParseError(f"Unexpected '}}' after key at offset {key_tok.start}")
 
     if expect_rbrace:
         raise VdfParseError("Unexpected EOF while waiting for '}'")
@@ -1031,7 +1031,10 @@ def recording_sections_only(text: str) -> str:
         for e in root.children
         if e.children is not None and e.key.lower() in ("gamerecording", "gamestream")
     ]
-    return f'"UserLocalConfigStore"{eol}{{{eol}{"".join(sections)}}}{eol}'
+    return (
+        f"// Only the recording settings. Do not copy this file over localconfig.vdf.{eol}"
+        f'"UserLocalConfigStore"{eol}{{{eol}{"".join(sections)}}}{eol}'
+    )
 
 
 def steam_backup_dir() -> Path:
