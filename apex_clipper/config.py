@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import sys
 import threading
-import threading
 
 APP_NAME = "ApexClipper"
 REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
