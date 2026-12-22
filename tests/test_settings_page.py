@@ -424,6 +424,15 @@ class FolderTests(SettingsPageCase):
                 win.btn_save_settings.click()
                 self.assertEqual((win.clip_list.count(), self.status(win)), (clips_after, (text, False)))
 
+    def test_save_does_not_say_that_clips_stay_where_they_no_longer_are(self) -> None:
+        self.add_clip()
+        win = self.window()
+        new = self.root / "moved by the player"
+        self.clips.rename(new)
+        win.ed_out_dir.setText(str(new))
+        win.btn_save_settings.click()
+        self.assertEqual((win.clip_list.count(), self.status(win)), (1, ("App settings saved.", False)))
+
     def test_clips_folder_that_cannot_be_written_is_not_saved(self) -> None:
         (self.root / "file").write_bytes(b"x")
         win = self.window()
@@ -685,6 +694,40 @@ class SteamSettingsTests(SettingsPageCase):
         minutes.setValue(120)
         account.setCurrentIndex(0)  # nothing is lost now
         self.assertEqual((self.question.call_count, account.currentIndex()), (3, 0))
+
+    def test_waiting_changes_never_go_into_the_file_of_another_account(self) -> None:
+        gone = self.add_account()
+        other = self.add_account(number="10000002", active=False)
+        win = self.window()
+        win.sp_steam_minutes.setValue(300)
+        del self.accounts[0]  # its file is missing for a moment
+        before = gone.read_bytes(), other.read_bytes()
+        win.tabs.setCurrentIndex(0)
+        win.tabs.setCurrentIndex(2)
+        self.assertEqual((win._selected_steam_account().account_id, win.sp_steam_minutes.value()), ("10000002", 120))
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+        win.btn_steam_apply.click()
+        self.assertEqual((gone.read_bytes(), other.read_bytes()), before)
+
+    def test_another_account_in_steam_is_noticed(self) -> None:
+        """The app may run for days, and the sound button and the yellow bar must never speak of the wrong account."""
+        self.add_account(APEX_ON.replace('"Audio_Mic"', '"Recording_Audio_Option"\t\t"1"\n\t\t"Audio_Mic"'))
+        self.add_account(SAMPLE_LOCALCONFIG_NO_GR, "10000002", active=False)  # does not record
+        self.add_account(number="10000003", active=False)  # records game audio only
+        win = self.window(tab=0)
+        win._on_sound_checked("ok", "12:00:00")
+        look = lambda: (win.btn_sound.text(), win.steam_banner.isVisible())  # noqa: E731
+        self.assertEqual(look(), ("Sound OK", False))
+        for number, seen in ((2, ("Check sound", False)), (1, ("Sound OK", True))):
+            self.accounts.insert(0, self.accounts.pop(number + (number == 1)))  # the active one comes first
+            win.close()
+            win.restore_window()
+            self.app.processEvents()
+            self.assertEqual(look(), seen)
+        self.assertIn("player2", win.lbl_steam_banner.text())
+
+        win.steam_banner.findChildren(QPushButton)[0].click()  # Configure Steam Recording...
+        self.assertEqual((win.tabs.currentIndex(), win._selected_steam_account().account_id), (2, "10000002"))
 
     def test_watched_folder_is_the_one_in_steams_file_also_if_the_page_shows_an_older_one(self) -> None:
         old, new = self.root / "Old", self.root / "New"
@@ -974,6 +1017,10 @@ class NamesAndTextsTests(SettingsPageCase):
             self.assertIn("Default: ", text, key)
             self.assertIn("if you allow the local hardware check", text.lower(), key)
         self.assertIn("shorter than this", gui.SETTING_INFO["idle_sec"][2])  # 20 seconds are possible too
+
+        for first_run, text in ((True, "will use standard defaults"), (False, "Your scan settings stay as they are")):
+            guide = gui.FirstRunSetupDialog(str(self.recordings), is_first_run=first_run)
+            self.assertIn(text, guide.lbl_hw_preview.text())
 
         win = self.window(speed_mode="turbo", decode_device="cpu")
         self.assertNotIn("Accurate", win.lbl_app_hw_summary.text())

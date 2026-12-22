@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -21,7 +22,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox, QPushButton, QSpinBox, QStyle, QStyleOptionSlider, QSystemTrayIcon
 
-from apex_clipper import clip_widgets, gui
+from apex_clipper import clip_widgets, gui, steam
 from apex_clipper.cache import StarredClips
 from apex_clipper.clip_info import recording_label, recording_start, when_text
 from apex_clipper.config import AppConfig
@@ -33,7 +34,7 @@ NEW, OLD = "2026-12-21_22-06-11", "2026-12-20_20-00-00"  # two sessions
 
 
 def ffmpeg(*args: str) -> None:
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", *args], check=True, timeout=30)
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", *args], check=True, timeout=120)
 
 
 @cache
@@ -517,6 +518,28 @@ class PictureTests(PageTestCase):
         self.assertAlmostEqual(second_in(win.clip_poster.pixmap().toImage()), 4.0, delta=0.15)
         self.assertFalse(any(path.exists() for path in old))
 
+    def test_stop_scan_does_not_disturb_the_look_at_a_clip(self):
+        """Stop Scan ends the FFmpeg of the scan. The one that looks at a clip would give a wrong answer, and that stays."""
+        clip = self.many(1)[0]
+        ffmpeg("-i", str(video()), "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v", "-map", "1:a", "-t", "12",
+               "-c:v", "copy", "-c:a", "aac", str(clip))
+        done = threading.Event()
+
+        def stop_all_the_time():
+            while not done.wait(0.002):
+                steam.terminate_active_ffmpeg(force_kill=True)
+
+        stopping = threading.Thread(target=stop_all_the_time)
+        stopping.start()
+        try:
+            picture = steam.extract_thumbnail(clip, self.picture(clip), seek_sec=6.0)
+            silent = steam.probe_no_sound(clip)
+        finally:
+            done.set()
+            stopping.join()
+        self.assertAlmostEqual(second_in(QImage(str(picture))), 6.0, delta=0.15)
+        self.assertTrue(silent)
+
     def test_large_videos_get_pictures_with_1280_pixels(self):
         clip = self.many(1)[0]
         ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1920x1080:r=5:d=1", "-c:v", "libx264", "-preset", "ultrafast", str(clip))
@@ -974,6 +997,29 @@ class ReplacedCopiesTests(PageTestCase):
         self.assertTrue(self.item(win, self.new).starred)
         self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key])
         self.assertFalse(win.notice_bar.isVisible())
+
+    def test_star_is_passed_on_although_the_list_could_not_be_read_at_the_start(self):
+        StarredClips(self.clips).set_starred(self.old_key, True)
+        with patch.object(StarredClips, "_read", side_effect=PermissionError("open in another program")):
+            win = self.window()
+        self.assertFalse(self.item(win, self.old).starred)
+        self.scan(win)
+        self.assertTrue(self.item(win, self.new).starred)
+        self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key])
+
+    def test_star_is_passed_on_if_the_app_is_closed_in_that_moment(self):
+        StarredClips(self.clips).set_starred(self.old_key, True)
+        win = self.window()
+        self.add(self.new.name, NEW)
+
+        def run(worker):  # the last thing that the scan does: the window has not looked at it yet when it closes
+            worker._wake_event.wait(60)
+            worker.copies_replaced.emit(str(self.new), [str(self.old)])
+
+        with patch.object(gui.WatcherWorker, "run", run):
+            win.worker.start()
+            win.shutdown_for_quit()
+        self.assertEqual(json.loads((self.clips / "starred_clips.json").read_text(encoding="utf-8")), [self.new_key])
 
     def test_player_is_told_when_a_star_is_lost(self):
         StarredClips(self.clips).set_starred(self.old_key, True)

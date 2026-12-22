@@ -102,7 +102,8 @@ class SessionCache:
         if all(file in self.clip_events for file in entry.clip_files):
             return
         clips = [(info.name_sec // CHUNK_SEC * CHUNK_SEC, file, info.counts)
-                 for file in entry.clip_files if (info := parse_clip_name(file.rsplit("/", 1)[-1]))]
+                 for file in entry.clip_files if (info := parse_clip_name(file.rsplit("/", 1)[-1]))
+                 and (info.start_sec != info.name_sec or not 0 < entry.total_chunks < entry.last_chunk_num)]
         clips.sort(key=lambda clip: clip[0])
         for i, (start, file, counts) in enumerate(clips):
             end = clips[i + 1][0] if i + 1 < len(clips) else float("inf")
@@ -172,7 +173,8 @@ class SessionCache:
                     rel = p.name
                 if rel not in files:
                     files.append(rel)
-                self.clip_events[rel] = win.marks
+                if not win.kept:
+                    self.clip_events[rel] = win.marks
 
             self._entries[session.session_id] = CachedSession(
                 session_id=session.session_id,

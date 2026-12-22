@@ -28,7 +28,7 @@ def make_clip(path, audio):
         [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=25:d=6",
          "-f", "lavfi", "-i", audio, "-t", "6", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
          "-c:a", "aac", str(path)],
-        check=True, timeout=30,
+        check=True, timeout=120,
     )
 
 

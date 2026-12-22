@@ -1544,7 +1544,10 @@ def probe_mp4_duration_fast(mp4_path: Path) -> float:
 
 
 def _ffmpeg_info(mp4_path: Path) -> str:
-    """Return what FFmpeg prints about a clip, or an empty text if it cannot be read."""
+    """Return what FFmpeg prints about a clip, or an empty text if it cannot be read.
+
+    Not in _ACTIVE_PROCS: Stop Scan would end it, and then a silent clip would count as one with sound for good.
+    """
     try:
         proc = subprocess.Popen(
             [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-protocol_whitelist", "file", "-i", str(Path(mp4_path).resolve())],
@@ -1557,7 +1560,6 @@ def _ffmpeg_info(mp4_path: Path) -> str:
         )
     except OSError:
         return ""
-    _register_proc(proc)
     try:
         return proc.communicate(timeout=20)[1] or ""
     except (subprocess.TimeoutExpired, OSError):
@@ -1567,8 +1569,6 @@ def _ffmpeg_info(mp4_path: Path) -> str:
         except OSError:
             pass
         return ""
-    finally:
-        _unregister_proc(proc)
 
 
 def probe_duration_sec(mp4_path: Path) -> float:
@@ -1630,8 +1630,7 @@ def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) 
         except OSError:
             tmp_thumb.unlink(missing_ok=True)
             return None
-        _register_proc(proc)
-        try:
+        try:  # not in _ACTIVE_PROCS: Stop Scan would end it, and then the start of the clip would be its picture for good
             proc.communicate(timeout=30)
         except (subprocess.TimeoutExpired, OSError):
             try:
@@ -1641,8 +1640,6 @@ def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) 
                 pass
             tmp_thumb.unlink(missing_ok=True)
             return None
-        finally:
-            _unregister_proc(proc)
         if proc.returncode == 0 and tmp_thumb.exists() and tmp_thumb.stat().st_size > 0:
             os.replace(tmp_thumb, resolved_thumb)
             return resolved_thumb

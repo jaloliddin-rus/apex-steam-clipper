@@ -36,6 +36,16 @@ class TrayTests(unittest.TestCase):
         self.addCleanup(win.hide)
         return win
 
+    def test_window_comes_back_as_large_as_it_was(self):
+        for show, maximized in ((gui.MainWindow.showMaximized, True), (gui.MainWindow.show, False)):
+            for hide in (gui.MainWindow.close, gui.MainWindow.showMinimized, lambda win: None):  # it can be open already
+                with self.subTest(maximized=maximized, hide=hide):
+                    win = self.window()
+                    show(win)
+                    hide(win)
+                    win.restore_window()
+                    self.assertEqual((win.isVisible(), win.isMinimized(), win.isMaximized()), (True, False, maximized))
+
     def test_first_visible_close_explains_tray_and_remembers_across_restarts(self):
         win = self.window()
         win.cfg.notify_on_clips = False

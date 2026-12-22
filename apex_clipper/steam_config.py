@@ -31,7 +31,7 @@ MODE_MANUAL = 2
 
 MODE_LABELS: dict[int, str] = {
     MODE_OFF: "Off (Do not record)",
-    MODE_BACKGROUND: "Record in Background (Required for Auto-Watch)",
+    MODE_BACKGROUND: "Record in Background (Recommended)",
     MODE_MANUAL: "Record Manually",
 }
 

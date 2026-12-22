@@ -278,7 +278,7 @@ def scan_session(
                 file_start = session.chunk_start_sec(there)
             if exported is None:
                 return None
-            win = replace(win, start_sec=file_start, cut=not existed and (too_late or there > first))
+            win = replace(win, start_sec=file_start, cut=not existed and (too_late or there > first), kept=too_late and existed)
             size_mb = exported.stat().st_size / (1024 * 1024)
             print(
                 f"  saved {session_dir.name}/{exported.name} ({win.end_sec - win.start_sec:.1f}s, {size_mb:.1f} MB) | {ev_desc}"

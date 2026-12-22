@@ -93,6 +93,19 @@ class ClipEventsTests(unittest.TestCase):
             {first: [(16.0, "knock")], second: [(16.0, "knock"), (41.5, "knock"), (45.0, "squad_wipe")]},
         )
 
+    def test_events_are_not_guessed_if_the_names_count_from_another_start(self):
+        """A version between 0.1.1 and this one counted the names from the real start, and the events from what was left."""
+        without_number = self.FOLDER + "apex_20261220_002509_00m16s_knock.mp4"
+        with_number = self.FOLDER + "apex_20261220_002509_c00893_00m16s_knock.mp4"
+        for file, total, known in ((without_number, 3287, True), (without_number, 2400, False), (with_number, 2400, True)):
+            with self.subTest(file=file, total=total):
+                self.old_history([(31.0, "knock")], [file])
+                path = self.out / ".clipper_state.json"
+                history = json.loads(path.read_text(encoding="utf-8"))
+                history[self.SID]["total_chunks"] = total  # fewer than the number of the last one: Steam deleted the first ones
+                path.write_text(json.dumps(history), encoding="utf-8")
+                self.assertEqual(SessionCache(self.out).clip_events, {file: [(16.0, "knock")]} if known else {})
+
     def test_events_of_clips_outlive_their_recording(self):
         clip = self.FOLDER + "apex_20261220_002509_00m16s_knock.mp4"
         for forget in (lambda c: c.remove(self.SID), lambda c: c.clear()):

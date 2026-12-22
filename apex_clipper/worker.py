@@ -29,12 +29,15 @@ from apex_clipper.steam import (
 )
 
 logger = logging.getLogger("apex_clipper")
-_NO_FOLDER = "Recordings folder not found. Choose it in Settings."
+_NO_FOLDER = "Recordings folder not found. Steam makes it when it records, or choose another one in Settings."
 # The names that the app gives its clips. A clip that the player copied, edited or renamed never counts as an older copy.
 _OWN_NAME_RE = re.compile(r"apex_[\w-]+?_\d+m\d\ds(?:_\d*(?:wipe|knock|elim|assist)s?)+(?:_new)?\.mp4")
-# The clips that were there before a scan: file -> (recording, earliest and latest time of each event in the clip).
-# The times count from the start of the recording, as in the names.
-_OlderClips = dict[Path, tuple[str, list[tuple[float, float]]]]
+# The times in these two count from the start of the recording, as in the names.
+# The clips that were there before a scan: file -> (recording, earliest and latest time of each event in the clip,
+# False if the app does not know when something happens in it: then it is one event that takes the whole clip).
+_OlderClips = dict[Path, tuple[str, list[tuple[float, float]], bool]]
+# A clip that this scan has saved: (file, from when to when it shows everything, times of the events that were recognized)
+_NewClip = tuple[Path, float, float, list[float]]
 
 
 def _failure_cause(exc: Exception) -> str:
@@ -106,6 +109,25 @@ def _own_clip(path: Path) -> tuple[ClipInfo, float] | None:
     return (info, length) if length > 0 else None
 
 
+def _is_all_there(events: list[tuple[float, float]], known: bool, new_clips: list[_NewClip]) -> bool:
+    """Is everything that happens in an older clip in the new ones, and has the scan recognized it again?
+
+    What a new clip shows without knowing it would be lost with the next repeated scan. So each event needs one of its own
+    in the new clips: another one right beside it does not count.
+    """
+    there = [new for new in new_clips if new[0].exists()]  # the player may have deleted one
+    if not known:
+        return all(any(start <= early and late <= end for _, start, end, _ in there) for early, late in events)
+    left = sorted((sec, start, end) for _, start, end, found in there for sec in found)
+    for early, late in sorted(events):
+        # Turbo looks only every 3 seconds, so the same event can have another time.
+        same = next((e for e in left if early - 4.0 <= e[0] <= late + 4.0 and e[1] <= early and late <= e[2]), None)
+        if same is None:
+            return False
+        left.remove(same)
+    return True
+
+
 class WatcherWorker(QThread):
     """Background watcher and explicit session scanner running cleanly off the Qt UI thread."""
 
@@ -129,6 +151,7 @@ class WatcherWorker(QThread):
         self._last_emitted_status: tuple[str, str] | None = None
         self._last_idle_fp: tuple | None = None
         self._cancelled_auto_chunks: dict[str, int] = {}
+        self._stopped_at = 0.0  # when the player last stopped a scan
         # session_id -> (last_chunk_num, fail_count, next_retry_monotonic)
         self._failed_auto_chunks: dict[str, tuple[int, int, float]] = {}
         self._failure_msg = ""  # stays on screen until the failed scans succeed or the settings change
@@ -167,6 +190,7 @@ class WatcherWorker(QThread):
             scanning = self._scanning
             if not paused:
                 self._cancelled_auto_chunks.clear()
+                self._stopped_at = 0.0
                 self._failed_auto_chunks.clear()
                 self._failure_msg = ""
         self._last_idle_fp = None
@@ -232,6 +256,7 @@ class WatcherWorker(QThread):
         with self._lock:
             active_stop = self._active_stop_event
             self._requested_sessions, self._requested_new = [], False  # asked for a moment before Auto-Watch began
+        self._last_emitted_status = None  # the window shows "Stopping the scan..." now, so it needs the next status in any case
         # Signal scan stop BEFORE terminating FFmpeg so GPU->CPU fallback does not trigger on cancel
         if active_stop is not None:
             active_stop.set()
@@ -392,7 +417,7 @@ class WatcherWorker(QThread):
         """Scan one session. None means interrupted; the fights finished before that stay saved and recorded."""
         status_txt = f"Scanning {label}"
         older = self._older_clips(cache, sess, 0 if force else cache.resume_index(sess))
-        shown: list[tuple[float, float]] = []
+        new_clips: list[_NewClip] = []
 
         def on_prog(cur: float, tot: float, _hits: int) -> None:
             pct = min(100, int(round(100.0 * cur / max(1.0, tot))))
@@ -401,12 +426,15 @@ class WatcherWorker(QThread):
         def on_clip(win: ClipWindow, path: Path) -> None:
             info = parse_clip_name(path.name)
             saved_titles.append(info.title if info else win.summary_tag())
-            self.clip_saved.emit(str(path), win.marks)
+            key = f"{path.parent.name}/{path.name}"
+            marks = cache.clip_events.get(key, []) if win.kept else win.marks
+            self.clip_saved.emit(str(path), marks)
             # Not only with record(): a scan that is stopped may never get there, and the older clip with its marks goes now.
             cache.load()
-            cache.clip_events[f"{path.parent.name}/{path.name}"] = win.marks
+            if marks:
+                cache.clip_events[key] = marks
             cache.save()
-            moved = self._replace_older_clips(older, shown, sess, win, path)
+            moved = self._replace_older_clips(older, new_clips, sess, win, path)
             if moved:
                 replaced.extend(moved)
                 self.copies_replaced.emit(str(path), [str(old) for old in moved])
@@ -455,6 +483,7 @@ class WatcherWorker(QThread):
     def _older_clips(self, cache: SessionCache, sess: SteamSession, first_idx: int) -> _OlderClips:
         """The clips that are there before a scan. Only from the part that it scans (again)."""
         out, seg = cache.output_dir, sess.seg_duration
+        begin = (sess.video_chunks[0][0] - 1) * seg
         from_sec = (sess.video_chunks[first_idx][0] - 1) * seg
         older: _OlderClips = {}
         for folder in (out, out / session_output_folder_name(sess)):  # version 0.1.0 used no subfolders
@@ -467,20 +496,22 @@ class WatcherWorker(QThread):
                 info, length = clip
                 # The name is rounded to a second, so the file may begin one chunk earlier than it says.
                 early, late = (sec // seg * seg for sec in (info.start_sec - 0.5, info.start_sec))
+                if late < begin:
+                    continue  # Steam has deleted its start, maybe before it was saved: then it begins later than its name says
                 marks = cache.clip_events.get(path.relative_to(out).as_posix(), ())
                 events = [(early + sec, late + sec) for sec, _kind in marks]
                 if not events:  # not known: it can be anywhere but in the first 3 s, the shortest time before an event
                     events = [(early + 4.0, late + length - 1.0)]
                 if events[0][0] >= from_sec:
-                    older[path] = info.recording, events
+                    older[path] = info.recording, events, bool(marks)
         return older
 
     def _replace_older_clips(
-        self, older: _OlderClips, shown: list[tuple[float, float]], sess: SteamSession, win: ClipWindow, new: Path
+        self, older: _OlderClips, new_clips: list[_NewClip], sess: SteamSession, win: ClipWindow, new: Path
     ) -> list[Path]:
-        """Move older clips to the Recycle Bin once the new ones show everything that happens in them.
+        """Move older clips to the Recycle Bin once everything that happens in them is in the new clips of this scan.
 
-        shown: from when to when each new clip of this scan goes. This one is added. Returns what was moved.
+        This new clip is added to new_clips. Returns what was moved.
         """
         for path in [path for path in older if path.name == new.name]:
             del older[path]  # this scan has just written it again
@@ -490,12 +521,11 @@ class WatcherWorker(QThread):
             return []  # Steam has deleted the start of this fight, so an older clip of it is better
         info, length = clip
         begin = (first_num - 1) * sess.seg_duration
-        shown.append((begin + 1.0, begin + length - 1.0))  # an event right at the edge would not really be in it
+        # An event right at the edge would not really be in it.
+        new_clips.append((new, begin + 1.0, begin + length - 1.0, [begin + sec for sec, _kind in win.marks]))
         moved: list[Path] = []
-        for path, (recording, events) in list(older.items()):
-            if recording != info.recording or not all(
-                any(start <= early and late <= end for start, end in shown) for early, late in events
-            ):
+        for path, (recording, events, known) in list(older.items()):
+            if recording != info.recording or not _is_all_there(events, known, new_clips):
                 continue
             del older[path]
             if self._move_to_recycle_bin(path):
@@ -533,6 +563,7 @@ class WatcherWorker(QThread):
 
     def _skip_stopped(self, sessions: list[SteamSession]) -> None:
         """The player stopped these scans, so leave the recordings alone until they get new footage."""
+        self._stopped_at = time.time()
         with self._lock:
             for sess in sessions:
                 self._cancelled_auto_chunks[sess.session_id] = sess.last_chunk_num
@@ -692,12 +723,15 @@ class WatcherWorker(QThread):
             self._emit_idle_status()
 
     def _waiting_for_recording_idle(self, recordings_dir: Path, idle_sec: float) -> bool:
-        elapsed = time.time() - latest_any_recording_mtime(recordings_dir)
+        newest = latest_any_recording_mtime(recordings_dir)
+        elapsed = time.time() - newest
         if elapsed >= idle_sec:
             return False
         self._last_idle_fp = None
         if elapsed < 15.0:
             self._emit_status("game_active", "A game is being recorded. Auto-Watch looks for new clips after it.")
+        elif newest < self._stopped_at:
+            self._emit_idle_status()  # what was recorded is left alone now, so no scan comes after the waiting time
         else:
             remaining = max(1, int(round(idle_sec - elapsed)))
             self._emit_status("game_active", f"Looking for new clips in {remaining} s")

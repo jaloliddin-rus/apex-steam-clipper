@@ -409,6 +409,22 @@ class EventTimesInClipsTests(ScanTestCase):
         self.assertEqual(saved, [("00m57s", [(3.0, "knock")], True), ("01m34s", [(7.0, "knock")], False)])
         self.assertEqual([self.picture_at(name, marks[0][0]) for name, marks, _ in saved], [63, 100])
 
+    def test_event_times_of_a_clip_without_its_start_stay_right_when_it_is_scanned_again(self) -> None:
+        self.record()
+        self.delete(1, 20)  # up to 60 s
+        det = FakeDetector((63, "knock"), (70, "squad_wipe"))
+        rest = parse_session(self.root / "video" / SID)
+        first = self.saved(det, rest)
+        self.assertEqual(first, [("00m57s", [(3.0, "knock"), (10.0, "squad_wipe")], True)])
+        for forget in (False, True):  # the file is left as it is, so its event times are right as they are
+            with self.subTest(forget=forget):
+                if forget:
+                    SessionCache(self.out).clear()
+                again = self.saved(det, rest, force=not forget)
+                self.assertEqual([told[:2] for told in again], [told[:2] for told in first])
+                self.assertEqual(self.marks(), {"00m57s_wipe_knock": first[0][1]})
+        self.assertEqual(self.picture_at("00m57s", 10.0), 70)
+
     def test_event_times_fit_when_steam_deletes_the_start_of_a_clip_during_the_scan(self) -> None:
         det = FakeDetector((14, "knock"), (18, "elimination"), hook=lambda sec: sec == 29 and self.delete(1, 5))
         saved = self.saved(det, self.record())  # the knock at 14 s is not in the clip any more

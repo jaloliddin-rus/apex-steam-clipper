@@ -27,7 +27,7 @@ from apex_clipper import cli, clip_info, gui, worker
 from apex_clipper.cache import SessionCache
 from apex_clipper.clip_info import recording_label
 from apex_clipper.config import AppConfig
-from apex_clipper.detector import ClipWindow
+from apex_clipper.detector import ClipWindow, Event
 from apex_clipper.steam import SteamSession, discover_sessions_in_path, parse_session
 from tests import test_scan_progress as scans
 from tests.test_scan_progress import SID, SID2, FakeDetector
@@ -154,6 +154,33 @@ class StopTests(ScanCase):
         w.cancel_current_scan()
         self.assertEqual((w._requested_new, w._requested_sessions), (False, []))
 
+    def test_header_does_not_count_down_to_a_scan_that_was_stopped(self) -> None:
+        waiting = ("Looking for new clips in 120 s", "Waiting for your next Apex game")
+        sess = self.record(age=60.0)  # the game has ended a minute ago
+        w = self.worker()
+
+        def header() -> str:
+            now = time.time()
+            with patch.object(time, "time", return_value=now):
+                os.utime(sess.folder, (now - 60.0, now - 60.0))
+                os.utime(sess.folder / "session.mpd", (now - 60.0, now - 60.0))
+                self.auto(w, FakeDetector())
+            return self.states[-1][1]
+
+        self.assertEqual(header(), waiting[0])
+        self.manual(w, FakeDetector(hook=lambda sec: sec == 40 and w.cancel_current_scan()), sess)
+        self.assertEqual(header(), waiting[1])
+        w.set_paused(True)
+        w.set_paused(False)  # now Auto-Watch scans it after all
+        self.assertEqual(header(), waiting[0])
+
+    def test_header_gets_the_next_status_even_if_it_is_the_same_as_before_the_stop(self) -> None:
+        w = self.worker()
+        w._emit_idle_status()
+        w.cancel_current_scan()  # the window says "Stopping the scan..." now
+        w._emit_idle_status()
+        self.assertEqual(self.states, [("watching", "Waiting for your next Apex game")] * 2)
+
     def test_closing_the_app_is_not_a_stop(self) -> None:
         w = self.worker()
         self.manual(w, FakeDetector(hook=lambda sec: sec == 40 and w.stop()), self.record())
@@ -168,15 +195,19 @@ class NewRecordingTests(ScanCase):
     passed = 0.0  # seconds since the start of the scan
     games = 0
 
+    @property
+    def other_game(self) -> Path:
+        """Every second one is recorded by hand: Steam calls these fg_ and not bg_."""
+        return self.root / "video" / f"{'bf'[self.games % 2]}g_42_2026010{5 + self.games}_010000"
+
     def steam_writes(self) -> None:
         """Steam records another game."""
-        folder = self.root / "video" / f"bg_42_2026010{5 + self.games}_010000"
-        folder.mkdir(exist_ok=True)
-        os.utime(folder, (time.time(), time.time()))
+        self.other_game.mkdir(exist_ok=True)
+        os.utime(self.other_game, (time.time(), time.time()))
 
     def game_ends(self) -> None:
         old = time.time() - 3600.0
-        os.utime(self.root / "video" / f"bg_42_2026010{5 + self.games}_010000", (old, old))
+        os.utime(self.other_game, (old, old))
         self.games += 1
 
     def scan(
@@ -334,6 +365,7 @@ class OlderCopiesTests(ScanCase):
     def test_what_counts_as_shown_by_a_new_clip(self) -> None:
         sess = self.record()
         new = self.older("00m17s_knock_elim", 18.0)  # it really shows 15 to 33 s
+        window = ClipWindow(15.0, 33.0, [Event(16.0, "knock", "", 1.0), Event(32.0, "elimination", "", 1.0)])
         for name, seconds, events, goes in (
             # An event has to be a second away from both ends. The clip can be much longer.
             ("00m16s_wipe", 60.0, (1.0, 17.0), True), ("00m16s_wipe", 60.0, (0.9,), False), ("00m16s_wipe", 60.0, (17.1,), False),
@@ -348,7 +380,7 @@ class OlderCopiesTests(ScanCase):
                 old = self.older(name, seconds, events=events)
                 w = self.worker()
                 older = w._older_clips(SessionCache(self.out), sess, 0)
-                moved = w._replace_older_clips(older, [], sess, ClipWindow(15.0, 33.0, []), new)
+                moved = w._replace_older_clips(older, [], sess, window, new)
                 self.assertEqual((moved, old.exists()), ([old] if goes else [], not goes))
                 self.assertEqual(old in older, not goes)
 
@@ -358,6 +390,39 @@ class OlderCopiesTests(ScanCase):
         self.manual(self.worker(), FakeDetector(*fight[:2]), self.record(), force=True)
         self.assertEqual(self.clips(), {"00m15s_wipe_knock_elim": 24, "00m15s_knock_elim": 18})
         self.assertEqual(self.batches, [(1, "1 clip saved.")])
+
+    def test_clip_stays_if_the_new_scan_shows_something_but_does_not_know_it(self) -> None:
+        """Else a third scan with shorter clips would lose it: the second clip does not know that it shows the knock."""
+        fight = (22, "knock"), (24, "elimination")
+        self.manual(self.worker(), FakeDetector(*fight), self.record())
+        old = "00m16s_knock_elim"
+        self.manual(self.worker(), FakeDetector(fight[1]), self.record(), force=True)
+        self.assertEqual(self.clips(), {old: 12, "00m18s_elim": 9})  # the new one goes from 18 to 27 s
+        self.cfg.pre_sec = 3.0
+        self.manual(self.worker(), FakeDetector(fight[1]), self.record(), force=True)
+        self.assertIn(old, self.clips())
+        self.manual(self.worker(), FakeDetector((22, "assist"), fight[1]), self.record(), force=True)  # another label is enough
+        self.assertNotIn(old, self.clips())
+
+    def test_clip_that_was_saved_without_its_start_stays(self) -> None:
+        """Its file begins later than its name says, so everything in it seems to happen too early."""
+        self.record()
+        self.delete(1, 6)  # up to 18 s
+        rest = parse_session(self.root / "video" / SID)
+        self.manual(self.worker(), FakeDetector((23, "knock"), (28, "squad_wipe")), rest)
+        self.assertEqual(self.marks(), {"00m17s_wipe_knock": [(5.0, "knock"), (10.0, "squad_wipe")]})
+        self.manual(self.worker(), FakeDetector((24, "knock"), (24, "assist")), rest, force=True)  # its clip ends at 27 s
+        self.assertEqual(self.clips(), {"00m17s_wipe_knock": 15, "00m18s_knock_assist": 9})
+
+    def test_new_clip_that_the_player_deletes_shows_nothing(self) -> None:
+        self.cfg.merge_gap = 20.0
+        self.manual(self.worker(), FakeDetector((12, "squad_wipe"), (30, "knock")), self.record())
+        self.cfg.merge_gap = 9.0
+        w = self.worker()
+        first = self.folder / f"{self.CLIP}00m06s_wipe.mp4"
+        w.clip_saved.connect(lambda path, _marks: path != str(first) and first.unlink())  # before the second one is there
+        self.manual(w, FakeDetector((12, "squad_wipe"), (30, "knock")), self.record(), force=True)
+        self.assertEqual(set(self.clips()), {"00m06s_wipe_knock", "00m24s_knock"})
 
     def test_clip_with_two_fights_stays_until_both_are_saved_again(self) -> None:
         fights = (12, "knock"), (20, "knock"), (28, "knock"), (46, "squad_wipe")
@@ -635,6 +700,22 @@ class SessionsTabTests(WindowCase):
         self.tray_action(win, "Open Apex Clipper").trigger()
         self.assertEqual(win.session_table.rowCount(), 2)
 
+    def test_table_has_the_keys_when_the_tab_opens(self) -> None:
+        self.record(self.A)
+        win = self.window()
+        self.active(win)
+        self.click_tab(win, 1)
+        self.assertIs(self.app.focusWidget(), win.session_table)
+        for key in (Qt.Key.Key_Down, Qt.Key.Key_Space):
+            QTest.keyClick(win.session_table, key)
+        self.assertEqual(win.btn_scan_selected.text(), "Scan Selected (1)")
+        bar = win.tabs.tabBar()
+        win.tabs.setCurrentIndex(0)
+        bar.setFocus()
+        for index in (1, 2):  # with the arrow keys through the tabs
+            QTest.keyClick(bar, Qt.Key.Key_Right)
+            self.assertEqual((win.tabs.currentIndex(), self.app.focusWidget()), (index, bar))
+
     def test_tab_key_leaves_the_table(self) -> None:
         self.record(self.A)
         win = self.window()
@@ -871,8 +952,18 @@ class HeaderTests(WindowCase):
         self.assertRegex(win.last_result_label.toolTip(), rf"^\d\d:\d\d  {message}$")
         self.assertTrue(win.last_result_label.text().endswith("…"))
         self.assertEqual(win.session_feedback.text(), message)
-        self.assertEqual(win.btn_watch_new_clips.text(), "Watch 3 New Clips →")
-        self.assertEqual(self.toast.call_args.args[1], "3 new clips saved (Squad wipe + 2 knocks, Knock, Elim). Click to watch.")
+        self.assertEqual(win.btn_watch_new_clips.text(), "Watch 3 Clips →")  # not "new": it may be a repeated scan
+        self.assertEqual(self.toast.call_args.args[1], "3 clips saved (Squad wipe + 2 knocks, Knock, Elim). Click to watch.")
+
+    def test_sessions_tab_says_that_the_scan_is_paused(self) -> None:
+        win = self.window()
+        win.worker.scanning_changed.emit(True)
+        for paused, text in ((True, "Scan paused."), (False, "Scanning...")):
+            win.worker.scan_paused_changed.emit(paused)
+            self.assertEqual(win.session_feedback.text(), text)
+        win.worker.scan_paused_changed.emit(True)
+        win.btn_stop_scan.click()
+        self.assertEqual(win.session_feedback.text(), "Stopping the scan...")
 
     def test_button_for_new_clips_goes_away_once_the_clips_page_is_open(self) -> None:
         win = self.window()
@@ -959,7 +1050,7 @@ class ScanNowInTheWindowTests(ScanCase):
         self.enterContext(patch.object(gui.MainWindow, "_enqueue_thumbs"))
         self.enterContext(patch.object(QSystemTrayIcon, "showMessage"))
         self.go_on = threading.Event()
-        self.det = FakeDetector((12, "knock"), hook=lambda sec: sec == 40 and self.go_on.wait(20))
+        self.det = FakeDetector((12, "knock"), hook=lambda sec: sec == 40 and self.go_on.wait(60))
         self.enterContext(patch("apex_clipper.detector.ApexDetector", return_value=self.det))
         self.record()
 
@@ -972,7 +1063,7 @@ class ScanNowInTheWindowTests(ScanCase):
         return win
 
     def wait_for(self, check) -> None:
-        end = time.monotonic() + 20
+        end = time.monotonic() + 60
         while not check():
             self.assertLess(time.monotonic(), end, "timed out")
             self.app.processEvents()

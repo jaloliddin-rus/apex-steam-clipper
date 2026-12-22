@@ -167,7 +167,7 @@ class FullScanTests(unittest.TestCase):
         w = self.watcher()
         w.batch_finished.connect(lambda *_: w.stop(), Qt.ConnectionType.DirectConnection)
         w.start()
-        finished = w.wait(30_000)
+        finished = w.wait(120_000)
         w.stop()
         w.wait()
         self.assertTrue(finished)

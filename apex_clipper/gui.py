@@ -1094,7 +1094,8 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Each recording session gets its own subfolder (for example, 2026-12-17_14-30-12) inside this folder. "
         "The names of these folders and of the clips hold UTC time (world time), like Steam's own names. "
         "The app shows your local time.\n\n"
-        "Defaults to <recordings folder>\\auto_clips (or Videos\\ApexClipper if recordings are inside Program Files).\n\n"
+        "Defaults to <recordings folder>\\auto_clips (or Videos\\ApexClipper if the recordings are in "
+        "Program Files or in Steam's own userdata folder).\n\n"
         "Change this if you want your clips saved on a different drive. Clips that you already have stay in the old folder. "
         "The scan history is copied from there (if the folder can be read), so that nothing is scanned a second time.",
     ),
@@ -1144,7 +1145,8 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "If another knock, elimination, squad wipe, or assist happens within this many seconds, Apex Clipper "
         "merges them into a single clip instead of creating separate overlapping clips.\n\n"
         "Default: 25 seconds.\n\n"
-        "Increase this to merge longer third-party fights into one clip.",
+        "Increase this to merge longer third-party fights into one clip. Clips that would overlap are always merged, so a value "
+        "below 'seconds before' plus 'seconds after' (23 with the defaults) changes nothing.",
     ),
     "idle_sec": (
         "Wait After Game Closes",
@@ -1287,7 +1289,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "- 100% local and offline — Apex Clipper is strictly a local clipping tool.\n"
         "- Zero data collection, zero analytics, zero network uploads.\n"
         "- Your hardware details are NEVER saved to settings, scan history, or logs.\n\n"
-        "If turned off, Apex Clipper checks none of this and uses safe standard defaults.",
+        "If turned off, Apex Clipper checks none of this. 'Reset to Recommended' then sets standard defaults.",
     ),
 }
 
@@ -1666,6 +1668,8 @@ class FirstRunSetupDialog(QDialog):
         else:
             self.lbl_hw_preview.setText(
                 "Hardware check is off — Apex Clipper will use standard defaults (Accurate · Auto GPU · 2 workers · 1 fps)."
+                if self._is_first_run
+                else "Hardware check is off. Your scan settings stay as they are."
             )
 
     def _browse(self) -> None:
@@ -1733,7 +1737,7 @@ class FirstRunSetupDialog(QDialog):
             self.lbl_steam_summary_badge.setText("Steam Recording: Manual")
             self.lbl_steam_summary_badge.setProperty("steamState", "warn")
             self.lbl_steam_summary_note.setText(
-                f"{who} — Steam is set to Manual Recording. Switch to Background Recording in Steam or Settings for Auto-Watch."
+                f"{who} — Steam is set to Manual Recording. Apex Clipper then finds only what you record by hand."
             )
         else:
             self.lbl_steam_summary_badge.setText("Steam Recording: OFF")
@@ -3109,7 +3113,8 @@ class MainWindow(QMainWindow):
         self._instance_server = server
 
     def restore_window(self) -> None:
-        self.showNormal()
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)  # showNormal() would also end "maximized"
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -3147,8 +3152,10 @@ class MainWindow(QMainWindow):
             self.refresh_clips()
             self.refresh_sessions()
             self.refresh_steam_recording_status()
-        elif self.tabs.currentIndex() == 1:
-            self.refresh_sessions()  # there may be new recordings since the window was closed
+        else:
+            if self.tabs.currentIndex() == 1:
+                self.refresh_sessions()  # there may be new recordings since the window was closed
+            QTimer.singleShot(0, self._update_steam_warning_banner)  # and another Steam account may be in use
         self._sync_steam_watch_timer()
 
     def hideEvent(self, event) -> None:
@@ -3167,6 +3174,8 @@ class MainWindow(QMainWindow):
             self.btn_watch_new_clips.setVisible(False)
         if index == 1 and self.isVisible():
             self.refresh_sessions()
+            if not self.tabs.tabBar().hasFocus():
+                self.session_table.setFocus()  # else the folder field gets the keys, and that cannot be edited
         if index == 2:
             self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
         self._sync_steam_watch_timer()
@@ -3263,6 +3272,7 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             terminate_active_ffmpeg(force_kill=True)
             self.worker.wait(6000)
+            QApplication.sendPostedEvents(self, QEvent.Type.MetaCall)  # its last signals: a star may have to be passed on
         else:
             terminate_active_ffmpeg(force_kill=True)
 
@@ -4537,7 +4547,7 @@ class MainWindow(QMainWindow):
         if is_unc_or_device_path(out_dir):
             QMessageBox.warning(self, "Exported Clips Folder", "Network (UNC) or device paths are not supported.\n\nNothing was saved.")
             return False
-        old_out_dir, had_clips = self.cfg.output_dir, bool(self._all_clip_entries)
+        old_out_dir, had_clips = self.cfg.output_dir, any(clip.path.exists() for clip in self._all_clip_entries)
         other_out_dir = Path(out_dir) != Path(old_out_dir)
         if other_out_dir:
             if self._scan_pending or self._is_scanning or self.worker.is_scanning():
@@ -4623,6 +4633,7 @@ class MainWindow(QMainWindow):
     def _open_steam_settings_section(self) -> None:
         self.tabs.setCurrentIndex(2)
         self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
+        self.cmb_steam_account.setCurrentIndex(0)  # the active one: the yellow bar and the sound check talk about it
         QTimer.singleShot(0, lambda: self.settings_scroll.ensureWidgetVisible(self.steam_card))
 
     def _make_banner(self, on_dismiss) -> tuple[QFrame, QLabel]:
@@ -5120,7 +5131,7 @@ class MainWindow(QMainWindow):
     def _update_steam_warning_banner(self) -> None:
         pgr = None
         try:
-            accounts = self._steam_accounts or list_steam_accounts()  # not loaded before the window was open once
+            accounts = list_steam_accounts()  # not self._steam_accounts: another account may be in use since then
             if accounts:
                 primary = accounts[0]
                 pgr = read_game_recording_settings(primary.localconfig_path)
@@ -5142,7 +5153,7 @@ class MainWindow(QMainWindow):
             self.steam_banner.setVisible(True)
         elif pgr.mode == MODE_MANUAL:
             self.lbl_steam_banner.setText(
-                f"Steam Game Recording for {who} is set to Manual Only — Auto-Watch needs Background Recording."
+                f"Steam Game Recording for {who} is set to Manual Only. Auto-Watch finds only what you record by hand."
             )
             self.steam_banner.setVisible(True)
         else:
@@ -5176,7 +5187,8 @@ class MainWindow(QMainWindow):
         self._steam_basic_form.setRowVisible(self._steam_account_field, len(self._steam_accounts) > 1)
         self._set_steam_controls_enabled(has_accounts)
 
-        if reload_fields or not has_accounts:
+        # If the account on the page is gone, its waiting changes must not end up in the file of another one.
+        if reload_fields or not has_accounts or self.cmb_steam_account.currentData() != prev_id:
             self._steam_form_dirty = False
             self._load_selected_steam_account()
         self._update_steam_gate_ui()
@@ -5301,6 +5313,8 @@ class MainWindow(QMainWindow):
 
     def _on_scan_paused_changed(self, paused: bool) -> None:
         self.btn_pause_scan.setText("Resume Scan" if paused else "Pause Scan")
+        if self._is_scanning and self.btn_stop_scan.isEnabled():  # after a click on Stop Scan its text stays
+            self.session_feedback.setText("Scan paused." if paused else "Scanning...")
 
     def _on_clip_saved(self, path_str: str, marks: list = ()) -> None:
         key = self._clip_cache_key(Path(path_str))
@@ -5345,6 +5359,7 @@ class MainWindow(QMainWindow):
     def _on_copies_replaced(self, new_path: str, old_paths: list) -> None:
         """The older clips of a fight are in the Recycle Bin already. The new clip takes over their star and the selection."""
         new_key, *old_keys = (self._clip_cache_key(Path(path)) for path in (new_path, *old_paths))
+        self._stars = StarredClips(Path(self.cfg.output_dir))  # it could have been unreadable before
         if any(key in self._stars for key in old_keys):
             if self._set_star(new_key, True) is not None:
                 clip = Clip(Path(new_path), 0, 0, "")
@@ -5370,7 +5385,7 @@ class MainWindow(QMainWindow):
         self.session_feedback.setText(message)
         self.last_result_label.setText(f"{datetime.now():%H:%M}  {message}")
         self.last_result_label.setVisible(True)
-        self.btn_watch_new_clips.setText(f"Watch {count} New Clip{'s' if count != 1 else ''} →")
+        self.btn_watch_new_clips.setText(f"Watch {count} Clip{'s' if count != 1 else ''} →")
         self.btn_watch_new_clips.setVisible(count > 0)
         if self._initial_ui_loaded:
             self.refresh_sessions()
@@ -5382,7 +5397,7 @@ class MainWindow(QMainWindow):
                 self._tray_message_opens_clips = True
                 self.tray.showMessage(
                     "Apex Clipper",
-                    f"{_plain_count(count, 'new clip')} saved ({summary}). Click to watch.",
+                    f"{_plain_count(count, 'clip')} saved ({summary}). Click to watch.",
                     self.app_icon,
                     5000,
                 )
@@ -5425,7 +5440,6 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._show_audio_source)  # after the page has its place on the screen
 
     def _show_audio_source(self) -> None:
-        self.cmb_steam_account.setCurrentIndex(0)  # the active one: the sound check talks about its setting
         self.settings_scroll.ensureWidgetVisible(self.cmb_steam_audio, 0, 80)
         self.cmb_steam_audio.setFocus()
 

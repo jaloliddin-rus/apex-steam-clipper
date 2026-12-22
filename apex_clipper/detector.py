@@ -94,6 +94,7 @@ class ClipWindow:
     end_sec: float
     events: list[Event]
     cut: bool = False  # Steam had already deleted the first seconds of this clip
+    kept: bool = False  # the older file with this name was left as it is
 
     @property
     def marks(self) -> list[tuple[float, str]]:

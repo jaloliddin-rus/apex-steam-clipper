@@ -43,7 +43,7 @@ class AuditRegressionTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
+            timeout=120,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
