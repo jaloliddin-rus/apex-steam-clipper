@@ -728,6 +728,70 @@ class KeyAndMouseTests(PageTestCase):
             self.assertEqual(policies[text], Qt.FocusPolicy.TabFocus, text)
         self.assertEqual(win.seek_slider.focusPolicy(), Qt.FocusPolicy.NoFocus)
 
+    def test_mouse_above_the_page_leaves_the_keys_to_the_list(self):
+        self.many(1)
+        win = self.window()
+        play = self.spy(win.player, "play")
+        win.worker.scanning_changed.emit(True)
+        win._on_warning("no_sound", "Steam recorded no sound.")
+        dismiss = next(button for button in win.notice_bar.findChildren(QPushButton) if button.text() == "Dismiss")
+        for button in (win.btn_pause, win.btn_pause_scan, win.btn_stop_scan, dismiss):
+            QTest.mouseClick(button, LEFT)
+            self.assertIs(QApplication.focusWidget(), win.clip_list, button.text())
+        self.assertEqual(win.btn_pause.text(), "Auto-Watch: OFF")
+        self.press(Qt.Key.Key_Space)
+        self.assertEqual(win.btn_pause.text(), "Auto-Watch: OFF")
+        play.assert_called_once()
+        above = [b for b in win.findChildren(QPushButton) if b.window() is win and not win.tabs.isAncestorOf(b)]
+        self.assertEqual({b.focusPolicy() for b in above}, {Qt.FocusPolicy.TabFocus})  # the Tab key still reaches them
+        self.assertTrue({win.btn_sound, win.btn_open_dir, win.btn_theme} < set(above))
+
+    def test_list_gets_the_keys_when_the_page_opens(self):
+        self.many(1)
+        win = self.window()
+        bar = win.tabs.tabBar()
+        win.tabs.setCurrentIndex(1)
+        win.worker.batch_finished.emit(1, ["knock"], "")
+        QTest.mouseClick(win.btn_watch_new_clips, LEFT)
+        self.assertEqual((win.tabs.currentIndex(), QApplication.focusWidget()), (0, win.clip_list))
+        for tab in (1, 0):  # the Sessions page would give the keys to that button again, but it is hidden now
+            QTest.mouseClick(bar, LEFT, pos=bar.tabRect(tab).center())
+        self.assertEqual((win.tabs.currentIndex(), QApplication.focusWidget()), (0, win.clip_list))
+        win.tabs.setCurrentIndex(1)
+        bar.setFocus()
+        self.press(Qt.Key.Key_Left)  # with the keyboard the tab bar keeps them
+        self.assertEqual((win.tabs.currentIndex(), QApplication.focusWidget()), (0, bar))
+        win.btn_open_dir.setFocus()
+        win.tabs.setCurrentIndex(1)
+        self.assertIs(QApplication.focusWidget(), win.btn_open_dir)
+
+    def test_volume_slider_shows_that_it_has_the_keys(self):
+        win = self.window()
+        for sheet in (gui.DARK_STYLESHEET, gui.LIGHT_STYLESHEET):
+            win.setStyleSheet(sheet)
+            looks = []
+            for widget in (win.clip_list, win.vol_slider):
+                widget.setFocus()
+                image = win.vol_slider.grab().toImage()
+                looks.append([image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height())])
+            self.assertGreater(max(contrast(*colors) for colors in zip(*looks)), 3)
+
+    def test_playing_clip_plays_on_when_the_list_is_shown_anew(self):
+        clip = self.many(2, playable=True)[0]
+        win = self.window()
+        self.click(win, clip)
+        self.wait_until_it_plays(win)
+        opened = self.spy(win.player, "setSource")
+        for change in (
+            lambda: win.cmb_clip_sort.setCurrentText("Best"),
+            lambda: self.choose(win, "All"),
+            lambda: win.cmb_clip_session.setCurrentIndex(1),
+            win.refresh_clips,
+        ):
+            change()
+            self.assertEqual((win.player.playbackState(), win._current_clip), (State.PlayingState, clip))
+        opened.assert_not_called()
+
     def test_click_on_the_selected_clip_plays_it(self):
         other, selected = self.many(2, playable=True)
         win = self.window()

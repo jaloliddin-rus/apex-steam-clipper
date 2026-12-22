@@ -2960,6 +2960,10 @@ class MainWindow(QMainWindow):
         ]
         QApplication.instance().focusChanged.connect(self._update_player_keys)
         self.tabs.currentChanged.connect(self._update_player_keys)
+        self.tabs.currentChanged.connect(self._give_keys_to_clip_list)
+        for button in self.findChildren(QPushButton):
+            if button.window() is self and not self.tabs.isAncestorOf(button):  # header, scan strip and yellow bars
+                button.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # a click must not take the keys from the page
         self.clip_list.setFocus()  # else the first button in the header would get the keys
 
     def _update_player_keys(self, *_args) -> None:
@@ -2971,6 +2975,11 @@ class MainWindow(QMainWindow):
                 and self._current_clip is not None
                 and not isinstance(QApplication.focusWidget(), needs_keys)
             )
+
+    def _give_keys_to_clip_list(self, tab: int) -> None:
+        """The button that opened the Clips page may be hidden now. Then Qt gives the keys to a button in the header."""
+        if tab == 0 and not self.tabs.isAncestorOf(self.focusWidget()):
+            self.clip_list.setFocus()
 
     # ---------- Window / Tray Lifecycle ----------
     def set_instance_server(self, server) -> None:

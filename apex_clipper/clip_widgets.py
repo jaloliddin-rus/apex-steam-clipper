@@ -48,6 +48,11 @@ QPushButton#ClipFilter:checked {
     border-color: #8a9bb5;
     color: #ffffff;
 }
+QSlider::handle:horizontal:focus {
+    width: 9px;
+    height: 9px;
+    border: 2px solid #ffffff;
+}
 """
 LIGHT_RULES = """
 QPushButton#ClipFilter {
@@ -57,6 +62,11 @@ QPushButton#ClipFilter:checked {
     background-color: #475569;
     border-color: #475569;
     color: #ffffff;
+}
+QSlider::handle:horizontal:focus {
+    width: 9px;
+    height: 9px;
+    border: 2px solid #1f2937;
 }
 """
 _DARK = {
