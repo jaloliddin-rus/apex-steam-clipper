@@ -3,9 +3,10 @@ import io
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
@@ -15,9 +16,31 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from apex_clipper import gui, sound
 from apex_clipper.config import AppConfig
 from apex_clipper.steam_config import SteamAccount
-from tests import real_play_alarm
+from tests import real_clock_error, real_play_alarm, real_play_silence, real_screen_is_free
 
 WRONG = 2**32 * 0.01  # 497 days ahead
+
+
+class FakeWindows:
+    """Every sound object of Windows in one: hands out time stamps, and starts from the right time at the shortest period."""
+
+    def __init__(self) -> None:
+        self.ahead, self.periods, self.frames = WRONG, [], 480
+
+    def get(self, number: int, *_args) -> "FakeWindows":
+        return self
+
+    def call(self, number: int, *args) -> None:
+        if number == 18:  # GetSharedModeEnginePeriod
+            for ref, value in zip(args[1:], (480, 48, 144, 480)):
+                ref._obj.value = value
+        elif number == 20:  # InitializeSharedAudioStream
+            self.periods.append(args[1].value)
+            self.ahead = 0.0 if args[1].value == 144 else self.ahead
+        elif number == 5:  # GetNextPacketSize
+            args[0]._obj.value = self.frames
+        elif number == 3 and len(args) == 5:  # GetBuffer of the recorder
+            args[4]._obj.value = int((time.perf_counter() + self.ahead) * 1e7)
 
 
 class FakeOutput:
@@ -51,6 +74,7 @@ class SoundWatcherTests(unittest.TestCase):
     def setUp(self) -> None:
         self.output = FakeOutput()
         use(self, self.output)
+        self.real_game_open = sound.steam_game_is_open
         self.game_open = self.enterContext(patch.object(sound, "steam_game_is_open", return_value=False))
         self.free = self.enterContext(patch.object(sound, "screen_is_free", return_value=True))
         self.watcher = sound.SoundWatcher(lambda: "")
@@ -74,6 +98,7 @@ class SoundWatcherTests(unittest.TestCase):
         return self.states[-1]
 
     def test_fault_that_starts_when_a_game_closes_is_repaired_before_the_next_game(self) -> None:
+        self.output.in_use = False  # only the game plays sound
         self.assertEqual(self.tick(0), "ok")
         self.assertEqual(self.tick(100, playing=True), "ok")
         checks = self.output.checks
@@ -84,6 +109,7 @@ class SoundWatcherTests(unittest.TestCase):
         self.output.error = WRONG
         self.assertEqual(self.tick(300), "repaired")
         self.assertEqual(self.output.repairs, 1)
+        self.output.in_use = True
         self.assertEqual(self.tick(360), "ok")
         self.assertEqual(self.tick(400, playing=True), "ok")
 
@@ -135,6 +161,9 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.output.repairs, 1)  # tried again only once a minute
         self.tick(60)
         self.assertEqual(self.output.repairs, 2)
+        self.watcher.check_now()
+        self.tick(62)
+        self.assertEqual(self.output.repairs, 3)
 
         self.output.id = ""  # unplugged, nothing else to play on
         self.assertEqual(self.tick(65), "waiting")
@@ -148,10 +177,12 @@ class SoundWatcherTests(unittest.TestCase):
 
     def test_headphones_in_another_socket_count_as_a_new_output_after_15_seconds(self) -> None:
         self.output.error, self.output.repair_works = WRONG, False
-        self.tick(0)
-        self.output.id = "headphones in another socket"
-        self.assertEqual([self.tick(now) for now in (5, 10, 15)], ["waiting"] * 3)
-        self.assertEqual(self.tick(20), "ok")
+        for start in (0, 100):  # the 15 seconds count anew each time
+            self.output.id = "headphones"
+            self.assertEqual(self.tick(start), "bad")
+            self.output.id = "headphones in another socket"
+            self.assertEqual([self.tick(start + sec) for sec in (5, 10, 15)], ["waiting"] * 3)
+            self.assertEqual(self.tick(start + 20), "ok")
 
     def test_still_wrong_after_plugging_in_again_is_bad(self) -> None:
         self.output.error, self.output.repair_works = WRONG, False
@@ -229,6 +260,14 @@ class SoundWatcherTests(unittest.TestCase):
         checks = self.output.checks
         self.assertEqual(self.tick(10), "ok")
         self.assertEqual(self.output.checks, checks + 1)
+        self.output.id = ""
+        self.assertEqual(self.tick(15), "no_output")
+        self.output.id = "monitor"  # the same one again
+        self.assertEqual(self.tick(20), "ok")
+        self.watcher.check_now()
+        self.tick(25)
+        self.tick(30)
+        self.assertEqual(self.output.checks, checks + 3)  # one click, one check
 
     def test_only_a_time_far_ahead_is_a_fault(self) -> None:
         for error in (0.4, -0.4, 3600.0, -200_000.0):  # slow wireless headphones, programs that act as headphones
@@ -257,14 +296,52 @@ class SoundWatcherTests(unittest.TestCase):
         self.watcher.stop()
         self.assertFalse(self.watcher._thread.is_alive())
 
+    def test_recording_is_recognized_by_its_folder(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / "video" / "bg_1172470_20261222_200000"
+        folder.mkdir(parents=True)
+        self.output.error = WRONG
+        for age, state, repairs in ((5, "bad_now", 0), (15, "repaired", 1)):  # Steam writes every 3 seconds
+            with self.subTest(age=age):
+                os.utime(folder, (time.time() - age,) * 2)
+                watcher = sound.SoundWatcher(lambda: str(folder.parents[1]))
+                watcher.checked.connect(lambda state, _time: self.states.append(state))
+                watcher.start()
+                self.addCleanup(watcher.stop)
+                self.assertEqual(self.next_report(ask=False), state)
+                watcher.stop()
+                self.assertEqual(self.output.repairs, repairs)
+
     def test_alarm_is_a_short_sound_that_can_be_heard(self) -> None:
         with patch.object(sound.winsound, "PlaySound") as play:
             real_play_alarm()
+        self.assertTrue(play.call_args.args[1] & sound.winsound.SND_MEMORY)
         with wave.open(io.BytesIO(play.call_args.args[0])) as wav:
             seconds = wav.getnframes() / wav.getframerate()
             samples = memoryview(wav.readframes(wav.getnframes())).cast("h")
         self.assertTrue(0.5 < seconds < 1.5)
         self.assertTrue(8000 < max(samples) < 20000)
+
+    def test_what_the_check_and_the_repair_ask_windows_for(self) -> None:
+        windows = FakeWindows()
+        with patch.object(sound, "_output"), patch.object(sound, "_open", return_value=windows):
+            self.assertAlmostEqual(real_clock_error(), WRONG, delta=60)
+            self.assertEqual(windows.periods, [])  # looking alone changes nothing
+            real_play_silence()
+            self.assertEqual(windows.periods, [144])
+            self.assertAlmostEqual(real_clock_error(), 0, delta=60)
+            windows.frames = 0
+            with self.assertRaises(OSError):  # no time stamps are no proof that all is well
+                real_clock_error()
+
+    def test_what_windows_and_steam_say_about_games_in_front(self) -> None:
+        for number, free in ((1, False), (2, False), (3, False), (4, False), (5, True), (6, True), (7, True)):
+            shell = Mock(SHQueryUserNotificationState=lambda ref: setattr(ref._obj, "value", number) or 0)
+            with self.subTest(number=number), patch.object(sound.ctypes, "WinDLL", return_value=shell):
+                self.assertEqual(real_screen_is_free(), free)
+        with patch.object(sound.winreg, "OpenKey"), patch.object(sound.winreg, "QueryValueEx") as value:
+            for app_id in (1172470, 0):
+                value.return_value = (app_id, 4)
+                self.assertEqual(self.real_game_open(), app_id != 0)
 
 
 class SoundWindowTests(unittest.TestCase):
@@ -272,7 +349,9 @@ class SoundWindowTests(unittest.TestCase):
         self.app = QApplication.instance() or QApplication([])
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.free = self.enterContext(patch.object(gui, "screen_is_free", return_value=True))
+        self.alarm_threads: list[threading.Thread] = []
         self.alarm = self.enterContext(patch.object(gui, "play_alarm"))
+        self.alarm.side_effect = lambda: self.alarm_threads.append(threading.current_thread())
         self.toast = self.enterContext(patch.object(QSystemTrayIcon, "showMessage"))
         self.enterContext(patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True))
         cfg = AppConfig(recordings_dir=root, output_dir=str(Path(root) / "clips"), tray_hint_shown=True)
@@ -297,17 +376,43 @@ class SoundWindowTests(unittest.TestCase):
         self.assertEqual(self.dialog.lbl_headline.text(), "Sound OK")
         self.assertEqual(self.dialog.lbl_checked.text(), "Updated: 20:01")
         self.assertTrue(self.dialog.btn_settings.isHidden())
-        for state in gui._SOUND_TEXTS.keys() - {"game_only"}:  # every state the watcher can report has a text
-            self.report(state)
-            self.assertTrue(self.dialog.lbl_text.text())
+        for state in ("ok", "repaired", "bad", "waiting", "bad_now", "no_output", "unknown"):  # all the watcher reports
+            with patch.object(gui, "_repolish") as repolish:
+                self.report(state)
+            kind, button, headline, text = gui._SOUND_TEXTS[state]
+            self.assertEqual((self.win.btn_sound.text(), self.dialog.lbl_headline.text()), (button, headline))
+            self.assertEqual(self.dialog.lbl_text.text(), text)
+            self.assertEqual(self.win.btn_sound.objectName(), gui._SOUND_BUTTON_STYLES[kind])
+            repolish.assert_any_call(self.dialog.lbl_headline)  # or it keeps the old color
         self.assertEqual(self.alarms(), 2)
+
+    def test_window_keeps_the_size_the_player_gave_it(self) -> None:
+        self.report("bad")
+        self.dialog.resize(700, 500)
+        self.report("bad")
+        self.assertEqual((self.dialog.width(), self.dialog.height()), (700, 500))
+
+    def test_app_starts_the_check_with_its_folder_and_stops_it(self) -> None:
+        with (
+            patch.object(gui.WatcherWorker, "start"),
+            patch.object(sound.SoundWatcher, "start") as start,
+            patch.object(sound.SoundWatcher, "stop") as stop,
+        ):
+            win = gui.MainWindow(self.win.cfg)
+            start.assert_called_once()
+            win.cfg = AppConfig(recordings_dir="chosen later")
+            self.assertEqual(win.sound._recordings_dir(), "chosen later")
+            win.shutdown_for_quit()
+            stop.assert_called_once()
 
     def test_failed_repair_gives_one_alarm_and_the_steps_and_turns_green(self) -> None:
         self.report("bad")
         self.report("bad")
         self.assertEqual(self.alarms(), 1)
+        self.assertNotIn(threading.main_thread(), self.alarm_threads)  # the window must not freeze meanwhile
         self.assertEqual(self.toast.call_count, 1)
         self.assertTrue(self.dialog.isVisible())
+        self.assertTrue(self.dialog.testAttribute(gui.Qt.WidgetAttribute.WA_ShowWithoutActivating))
         self.assertIn("Unplug your headphones", self.dialog.lbl_text.text())
         self.assertEqual(self.win.btn_sound.objectName(), "DangerBtn")
         self.report("waiting")
@@ -369,6 +474,7 @@ class SoundWindowTests(unittest.TestCase):
         self.report("bad_now")
         self.assertEqual(self.alarms(), 1)
         self.assertFalse(self.dialog.isVisible())
+        self.assertEqual(self.win.btn_sound.objectName(), "DangerBtn")
         self.assertIn("Close the game", self.toast.call_args.args[1])
         self.report("no_output")  # unplugged for a moment
         self.report("repaired")

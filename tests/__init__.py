@@ -29,7 +29,8 @@ def _no_real_sound(*args, **kwargs):
     raise OSError("Not in tests: the real sound output")
 
 
-real_play_alarm = sound.play_alarm
+real_play_alarm, real_clock_error, real_play_silence = sound.play_alarm, sound.clock_error, sound.play_silence
+real_screen_is_free = sound.screen_is_free
 for _name in ("output_state", "clock_error", "play_silence", "play_alarm"):
     setattr(sound, _name, _no_real_sound)
 sound.screen_is_free = lambda: True  # whatever is on the real screen

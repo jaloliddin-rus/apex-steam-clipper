@@ -64,6 +64,7 @@ class WarningsUiTests(unittest.TestCase):
     def window(self, **kwargs):
         cfg = AppConfig(recordings_dir=str(self.root), output_dir=str(self.clips), player_muted=True, tray_hint_shown=True)
         win = gui.MainWindow(cfg, start_worker=False, **kwargs)
+        win.player.setAudioOutput(None)  # plays the clips, but never opens the PC's real sound output
         self.addCleanup(win.shutdown_for_quit)
         self.addCleanup(win.hide)
         return win
