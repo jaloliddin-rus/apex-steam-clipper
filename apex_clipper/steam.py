@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from typing import Callable, Iterator
 
@@ -38,6 +39,13 @@ _SILENT_AUDIO_BYTES_PER_SEC = 10_000
 
 class _ChunkReadError(RuntimeError):
     """Raised when reading .m4s chunk bytes from disk fails (not a GPU decode error)."""
+
+
+class SessionDeletedError(_ChunkReadError):
+    """Raised when Steam deleted the whole recording before or while it was scanned."""
+
+    def __init__(self) -> None:
+        super().__init__("Steam already deleted this recording")
 
 
 def _register_proc(proc: subprocess.Popen) -> None:
@@ -182,6 +190,22 @@ class SteamSession:
             except OSError:
                 pass
         return max(mtimes, default=0.0)
+
+    @property
+    def is_deleted(self) -> bool:
+        """True once the recording is gone. Steam deletes the oldest chunks first, so the newest one goes last."""
+        return not (self.video_init.exists() and self.video_chunks[-1][1].exists())
+
+    @property
+    def is_growing(self) -> bool:
+        """True while Steam is still adding chunks (unlike latest_mtime, deleting old chunks does not count)."""
+        num, last = self.video_chunks[-1]
+        if last.with_name(f"chunk-stream0-{num + 1:05d}.m4s").exists():
+            return True
+        try:
+            return time.time() - last.stat().st_mtime < 15.0
+        except OSError:
+            return False
 
 
 def _local_tag(elem: ET.Element) -> str:
@@ -897,11 +921,13 @@ def _run_ffmpeg_stream(
 
     stop_event = threading.Event()
     feed_errors: list[OSError] = []
+    missing_head = 0  # chunks at the start of the slice that Steam deleted before we could read them
 
     def _should_stop() -> bool:
         return stop_event.is_set() or external_stop()
 
     def _feed() -> None:
+        nonlocal missing_head
         try:
             if not _should_stop():
                 try:
@@ -910,11 +936,16 @@ def _run_ffmpeg_stream(
                     feed_errors.append(exc)
                     return
                 proc.stdin.write(init_bytes)
-            for _, ch_path in chunk_slice:
+            for i, (_, ch_path) in enumerate(chunk_slice):
                 if _should_stop():
                     break
                 try:
                     chunk_bytes = ch_path.read_bytes()
+                except FileNotFoundError:
+                    # Later gaps need no care: the fps filter fills them by timestamp.
+                    if i == missing_head:
+                        missing_head += 1
+                    continue
                 except OSError as exc:
                     feed_errors.append(exc)
                     return
@@ -983,7 +1014,7 @@ def _run_ffmpeg_stream(
                     rel_t = idx * session.seg_duration
             else:
                 rel_t = idx / fps
-            yield rel_t, frame
+            yield missing_head * session.seg_duration + rel_t, frame
             idx += 1
         finished_normally = not _should_stop()
     finally:
@@ -1010,8 +1041,10 @@ def _run_ffmpeg_stream(
         err_thread.join(timeout=2.0)
         err = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
         if feed_errors and finished_normally:
-            raise _ChunkReadError(f"Chunk read failed: {feed_errors[0]}")
-        if finished_normally and rc != 0:
+            if isinstance(feed_errors[0], FileNotFoundError):  # only the init file: missing chunks are skipped
+                raise SessionDeletedError
+            raise _ChunkReadError(f"Chunk read failed: {feed_errors[0]}") from feed_errors[0]
+        if finished_normally and rc != 0 and missing_head < len(chunk_slice):
             raise RuntimeError(f"FFmpeg decode failed (rc={rc}, hwaccel={hwaccel_extra}): {err[:300]}")
 
 
@@ -1120,6 +1153,7 @@ def iter_cropped_frames(
     roi_norm: tuple[float, float, float, float],
     fps: float = 1.0,
     start_index: int = 0,
+    end_index: int | None = None,
     hwaccel: bool = True,
     *,
     decode_device: str | None = None,
@@ -1128,12 +1162,12 @@ def iter_cropped_frames(
     allow_hardware_probe: bool = False,
     stop_event: threading.Event | None = None,
 ) -> Iterator[tuple[float, np.ndarray, int]]:
-    """Decode cropped BGR frames from session.video_chunks[start_index:].
+    """Decode cropped BGR frames from session.video_chunks[start_index:end_index].
 
     Yields (session_time_sec, bgr_frame, stream_id).
     Uses parallel decode streams on long recordings (>=32 chunks) in accurate mode.
     """
-    chunk_slice = session.video_chunks[start_index:]
+    chunk_slice = session.video_chunks[start_index:end_index]
     if not chunk_slice:
         return
 
@@ -1271,6 +1305,33 @@ def iter_cropped_frames(
             raise worker_errors[0]
 
 
+def grab_region(
+    session: SteamSession,
+    t_sec: float,
+    roi_norm: tuple[float, float, float, float],
+) -> np.ndarray | None:
+    """Return one region of the full frame at t_sec, or None if it cannot be read."""
+    idx = session.chunk_index_for_time(t_sec)
+    x1, x2 = (int(roi_norm[i] * session.width) & ~1 for i in (0, 2))
+    y1, y2 = (int(roi_norm[i] * session.height) & ~1 for i in (1, 3))
+    try:
+        frames = list(
+            _run_ffmpeg_stream(
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                session,
+                [session.video_chunks[idx]],
+                (x1, y1, x2 - x1, y2 - y1),
+                1.0,
+                [],
+                external_stop=lambda: False,
+            )
+        )
+    except (OSError, RuntimeError):
+        return None
+    rel_t = t_sec - session.chunk_start_sec(idx)
+    return min(frames, key=lambda f: abs(f[0] - rel_t))[1] if frames else None
+
+
 def export_clip(
     session: SteamSession,
     start_sec: float,
@@ -1279,7 +1340,11 @@ def export_clip(
     *,
     cancel_event: threading.Event | None = None,
 ) -> Path | None:
-    """Losslessly cut [start_sec, end_sec] from Steam .m4s chunks into an MP4 file."""
+    """Losslessly cut [start_sec, end_sec] from Steam .m4s chunks into an MP4 file.
+
+    Chunks that Steam deleted in the meantime are left out. The returned path is <name>_new.mp4 if an older,
+    different clip with that name is open in a player.
+    """
     total_chunks = len(session.video_chunks)
     if total_chunks == 0:
         raise ValueError(f"Session has no video chunks: {session.folder}")
@@ -1312,14 +1377,23 @@ def export_clip(
             return None
         with tempfile.TemporaryDirectory(prefix=".apex_tmp_", dir=str(output_path.parent)) as td:
             v_tmp = (Path(td) / "v.mp4").resolve()
+            present: list[int] = []
             with open(v_tmp, "wb") as out_v:
                 out_v.write(session.video_init.read_bytes())
-                for _, ch_path in selected:
+                for num, ch_path in selected:
                     if cancel_event is not None and cancel_event.is_set():
                         return None
-                    out_v.write(ch_path.read_bytes())
+                    try:
+                        out_v.write(ch_path.read_bytes())
+                    except FileNotFoundError:
+                        continue
+                    present.append(num)
+            if not present:
+                raise FileNotFoundError(f"Steam already deleted this part of {session.session_id}")
+            if len(present) < len(selected) and output_path.exists():
+                return output_path  # the clip saved earlier is more complete
 
-            audio_parts = [session.audio_chunks[num] for num, _ in selected if num in session.audio_chunks]
+            audio_parts = [session.audio_chunks[num] for num in present if num in session.audio_chunks]
             if session.audio_init is not None and len(audio_parts) != len(selected):
                 logger.warning("Missing audio fragments in %s; keeping available audio for %s", session.session_id, output_path.name)
             cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file", "-copyts", "-i", str(v_tmp)]
@@ -1331,7 +1405,10 @@ def export_clip(
                     for audio_part in audio_parts:
                         if cancel_event is not None and cancel_event.is_set():
                             return None
-                        out_a.write(audio_part.read_bytes())
+                        try:
+                            out_a.write(audio_part.read_bytes())
+                        except FileNotFoundError:
+                            continue
                 cmd += ["-protocol_whitelist", "file", "-i", str(a_tmp), "-map", "0:v:0", "-map", "1:a:0"]
             else:
                 cmd += ["-map", "0:v:0", "-map", "0:a?"]
@@ -1366,7 +1443,15 @@ def export_clip(
                 return None
             if proc.returncode != 0 or not part_path.exists() or part_path.stat().st_size == 0:
                 raise RuntimeError(f"FFmpeg export failed (rc={proc.returncode}): {(err or '').strip()}")
-            os.replace(part_path, output_path)
+            try:
+                os.replace(part_path, output_path)
+            except PermissionError:
+                # Windows refuses this while the old clip is open, for example in the app's own player.
+                if not output_path.exists():
+                    raise
+                if part_path.stat().st_size != output_path.stat().st_size:
+                    output_path = output_path.with_name(f"{output_path.stem}_new.mp4")
+                    os.replace(part_path, output_path)
     finally:
         part_path.unlink(missing_ok=True)
         if created_parent and not output_path.exists():

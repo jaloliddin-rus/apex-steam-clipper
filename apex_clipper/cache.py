@@ -99,6 +99,11 @@ class SessionCache:
         entry = self._entries.get(session_id)
         return entry.last_chunk_num if entry is not None else -1
 
+    def resume_index(self, session: SteamSession) -> int:
+        """Index of the first chunk that has not been scanned yet (0 for a new session)."""
+        last_done = self.last_chunk(session.session_id)
+        return next((i for i, (num, _) in enumerate(session.video_chunks) if num > last_done), len(session.video_chunks))
+
     def status(self, session: SteamSession) -> str:
         """Return 'new', 'partial' (new chunks appended), or 'cached'."""
         entry = self._entries.get(session.session_id)
@@ -115,16 +120,19 @@ class SessionCache:
         speed_mode: str,
         windows: list[ClipWindow],
         clip_paths: list[Path | None],
+        through_chunk_num: int | None = None,
     ) -> None:
+        """Remember that the session is scanned through this chunk (default: all of it)."""
+        through = session.last_chunk_num if through_chunk_num is None else through_chunk_num
         with _CACHE_LOCK:
             self.load()
             prev = self._entries.get(session.session_id)
-            ev_list = list(prev.events) if prev and session.last_chunk_num > prev.last_chunk_num else []
+            ev_list = list(prev.events) if prev and through > prev.last_chunk_num else []
             for win in windows:
                 for ev in win.events:
                     # Privacy: do not persist opponent gamer tags (ev.text) on disk
                     ev_list.append({"time_sec": round(ev.time_sec, 1), "kind": ev.kind})
-            files = list(prev.clip_files) if prev and session.last_chunk_num > prev.last_chunk_num else []
+            files = list(prev.clip_files) if prev and through > prev.last_chunk_num else []
             try:
                 out_root = self.output_dir.resolve()
             except OSError:
@@ -141,7 +149,7 @@ class SessionCache:
 
             self._entries[session.session_id] = CachedSession(
                 session_id=session.session_id,
-                last_chunk_num=session.last_chunk_num,
+                last_chunk_num=through,
                 total_chunks=len(session.video_chunks),
                 scanned_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
                 speed_mode=speed_mode,

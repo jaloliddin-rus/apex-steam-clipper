@@ -15,6 +15,17 @@ from apex_clipper.worker import WatcherWorker
 
 
 def make_session(root: Path) -> SteamSession:
+    # Only what a scan looks for on disk: the init file and chunks that Steam finished writing long ago.
+    (root / "init-stream0.m4s").write_bytes(b"init")
+    (root / "session.mpd").write_text(
+        '<MPD><Period><AdaptationSet contentType="video"><Representation width="1920" height="1080">'
+        '<SegmentTemplate timescale="1000" duration="1000"/></Representation></AdaptationSet></Period></MPD>',
+        encoding="utf-8",
+    )
+    for i in range(1, 33):
+        chunk = root / f"chunk-stream0-{i}.m4s"
+        chunk.touch()
+        os.utime(chunk, (1_700_000_000, 1_700_000_000))
     return SteamSession(
         folder=root,
         session_id="bg_1172470_20260101_010000",
@@ -59,6 +70,7 @@ class DesktopScanTests(unittest.TestCase):
                         patch("apex_clipper.detector.ApexDetector", return_value=detector),
                         patch("apex_clipper.steam.imageio_ffmpeg.get_ffmpeg_exe", return_value="test-ffmpeg"),
                         patch("apex_clipper.steam._run_ffmpeg_stream", return_value=[(0.0, object())]) as decode,
+                        patch("apex_clipper.cli.grab_region", return_value=None),
                         patch("apex_clipper.cli.export_clip", side_effect=save_clip) as export,
                         patch("apex_clipper.worker.terminate_active_ffmpeg"),
                     ):

@@ -62,6 +62,9 @@ class SessionFolderExportTests(unittest.TestCase):
             out_dir = root / "out"
             out_dir.mkdir()
             sess = _make_session(root, "bg_1172470_20261217_143012")
+            for path in (sess.video_init, sess.video_chunks[0][1]):
+                path.touch()
+                os.utime(path, (1_700_000_000, 1_700_000_000))
             detector = Mock(frames_seen=1, frames_ocr=0, frames_template_skipped=0, frames_static_skipped=0)
 
             def one_frame(*_args, **_kwargs):

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+from functools import partial
+import logging
 import math
 from pathlib import Path
 import re
@@ -9,18 +12,31 @@ import time
 from typing import Callable
 
 from apex_clipper.cache import SessionCache
-from apex_clipper.config import _clamp_float, _clamp_int, is_reparse_point, load_config
-from apex_clipper.detector import APEX_FEED_ROI_NORM, ApexDetector, ClipWindow, merge_events
+from apex_clipper.config import AppConfig, _clamp_float, _clamp_int, is_reparse_point, load_config
+from apex_clipper.detector import (
+    APEX_FEED_ROI_NORM,
+    SPECTATE_STRIP_NORM,
+    ApexDetector,
+    ClipWindow,
+    Event,
+    is_spectating,
+    merge_events,
+)
 from apex_clipper.steam import (
     APEX_APP_ID,
+    SessionDeletedError,
     SteamSession,
     discover_sessions,
     export_clip,
+    grab_region,
     iter_cropped_frames,
     latest_any_recording_mtime,
     parse_session,
 )
 
+logger = logging.getLogger("apex_clipper")
+# Scans run in blocks of about 10 minutes of video. Finished fights are saved and recorded after every block.
+_BLOCK_CHUNKS = 200
 
 _SESSION_FOLDER_TS_RE = re.compile(
     r"^(?:bg|fg|clip)_\d+_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(.+))?$"
@@ -63,11 +79,16 @@ def _clip_filename(session: SteamSession, win: ClipWindow) -> str:
         if short_id.startswith(prefix):
             short_id = short_id[len(prefix):]
     short_id = re.sub(r"[^A-Za-z0-9_\-]", "_", short_id) or "session"
-    if session.video_chunks and session.video_chunks[0][0] > 1:
-        start_idx = session.chunk_index_for_time(win.start_sec, ceil_end=False)
-        start_chunk_num = session.video_chunks[start_idx][0]
-        return f"apex_{short_id}_c{start_chunk_num:05d}_{_fmt_ts(win.start_sec)}_{win.summary_tag()}.mp4"
-    return f"apex_{short_id}_{_fmt_ts(win.start_sec)}_{win.summary_tag()}.mp4"
+    # Count from the real start of the recording, so the name stays the same after Steam deletes old chunks.
+    idx = session.chunk_index_for_time(win.start_sec)
+    start_sec = (session.video_chunks[idx][0] - 1) * session.seg_duration + win.start_sec - session.chunk_start_sec(idx)
+    return f"apex_{short_id}_{_fmt_ts(max(0.0, start_sec))}_{win.summary_tag()}.mp4"
+
+
+def _is_spectated(session: SteamSession, t_sec: float) -> bool:
+    """True if the player was watching a teammate at this time (unreadable video counts as the player's own)."""
+    strip = grab_region(session, t_sec, SPECTATE_STRIP_NORM)
+    return strip is not None and is_spectating(strip)
 
 
 def scan_session(
@@ -80,7 +101,6 @@ def scan_session(
     post_sec: float,
     merge_gap: float,
     start_chunk_index: int = 0,
-    min_event_sec: float = 0.0,
     dry_run: bool = False,
     speed_mode: str = "accurate",
     decode_device: str = "auto",
@@ -92,130 +112,265 @@ def scan_session(
     stop_event: threading.Event | None = None,
     on_progress: Callable[[float, float, int], None] | None = None,
     on_clip_saved: Callable[[ClipWindow, Path], None] | None = None,
+    on_clip_lost: Callable[[ClipWindow], None] | None = None,
+    on_checkpoint: Callable[[int, list[tuple[ClipWindow, Path | None]]], None] | None = None,
 ) -> list[tuple[ClipWindow, Path | None]] | None:
+    """Scan video_chunks[start_chunk_index:] and save a clip of every fight. Returns None if it was interrupted.
+
+    After every block, on_checkpoint gets the last chunk that never needs scanning again and the block's results.
+    Raises SessionDeletedError if Steam deletes the whole recording in the meantime.
+    """
     t0 = time.perf_counter()
-    events = []
+    events: list[Event] = []  # raw hits of fights that are not finished yet
+    raw_hits = 0
+    results: list[tuple[ClipWindow, Path | None]] = []
+    lost = 0
     chunks_to_scan = max(1, len(session.video_chunks) - start_chunk_index)
     scan_dur_sec = max(0.1, session.duration_sec - session.chunk_start_sec(start_chunk_index))
     expected_frames = max(1.0, float(chunks_to_scan) if speed_mode == "turbo" else scan_dur_sec * fps)
-    frames_processed = 0
     next_progress_pct = 15.0
     last_abort_check = time.monotonic()
     last_ui_progress = 0.0
     stop_ev = stop_event if stop_event is not None else threading.Event()
 
-    gen = iter_cropped_frames(
-        session,
-        APEX_FEED_ROI_NORM,
-        fps=fps,
-        start_index=start_chunk_index,
-        decode_device=decode_device,
-        speed_mode=speed_mode,
-        workers=workers,
-        allow_hardware_probe=allow_hardware_probe,
-        stop_event=stop_ev,
-    )
-    try:
-        for t_sec, crop, stream_id in gen:
-            last_pause_abort = 0.0
-            while pause_event is not None and pause_event.is_set():
-                if stop_ev.is_set():
-                    return None
-                now_p = time.monotonic()
-                if should_abort is not None and (now_p - last_pause_abort) >= 0.5:
-                    last_pause_abort = now_p
-                    if should_abort():
-                        stop_ev.set()
-                        return None
-                time.sleep(0.15)
-            frames_processed += 1
-            now_mono = time.monotonic()
-            if should_abort is not None and (now_mono - last_abort_check) >= abort_check_sec:
-                last_abort_check = now_mono
-                if should_abort():
-                    stop_ev.set()
-                    print(
-                        f"  [{session.session_id}] paused: active game recording detected; will resume once idle.",
-                        flush=True,
-                    )
-                    return None
-            pct = min(99.0, 100.0 * frames_processed / expected_frames)
-            if on_progress is not None and (now_mono - last_ui_progress) >= 0.35:
-                last_ui_progress = now_mono
-                on_progress(scan_dur_sec * (pct / 100.0), max(1.0, scan_dur_sec), len(events))
-            if pct >= next_progress_pct and session.duration_sec >= 120.0:
-                print(
-                    f"  [{session.session_id}] {pct:.0f}% | ocr={detector.frames_ocr} | raw_hits={len(events)}",
-                    flush=True,
-                )
-                next_progress_pct += 15.0
-            events.extend(detector.detect_frame(t_sec, crop, tag=session.session_id, stream_id=stream_id))
-    finally:
-        gen.close()
-
-    if (should_abort is not None and should_abort()) or (stop_event is not None and stop_event.is_set()):
-        return None
-
-    if on_progress is not None:
-        on_progress(scan_dur_sec, max(1.0, scan_dur_sec), len(events))
-
-    windows = merge_events(
-        events,
+    merge = partial(
+        merge_events,
         duration_sec=session.duration_sec,
         merge_gap=merge_gap,
         pre_sec=pre_sec,
         post_sec=post_sec,
     )
-    if min_event_sec > 0.0:
-        windows = [w for w in windows if any(ev.time_sec >= min_event_sec for ev in w.events)]
+    fight_gap = max(merge_gap, pre_sec + post_sec)
+    total_chunks = len(session.video_chunks)
+    first_num = session.video_chunks[min(start_chunk_index, total_chunks - 1)][0]
+    done_through = first_num - 1
+
+    def interrupted() -> bool:
+        return (should_abort is not None and should_abort()) or stop_ev.is_set()
+
+    logger.info(
+        "Scan started: %s, chunks %d to %d (%s)",
+        session.session_id,
+        first_num,
+        session.last_chunk_num,
+        speed_mode,
+    )
+    for block_start in range(start_chunk_index, total_chunks, _BLOCK_CHUNKS):
+        block_end = min(total_chunks, block_start + _BLOCK_CHUNKS)
+        frames_processed = expected_frames * (block_start - start_chunk_index) / chunks_to_scan
+        detector._prev_gray_by_stream.clear()
+        gen = iter_cropped_frames(
+            session,
+            APEX_FEED_ROI_NORM,
+            fps=fps,
+            start_index=block_start,
+            end_index=block_end,
+            decode_device=decode_device,
+            speed_mode=speed_mode,
+            workers=workers,
+            allow_hardware_probe=allow_hardware_probe,
+            stop_event=stop_ev,
+        )
+        try:
+            for t_sec, crop, stream_id in gen:
+                last_pause_abort = 0.0
+                while pause_event is not None and pause_event.is_set():
+                    if stop_ev.is_set():
+                        return None
+                    now_p = time.monotonic()
+                    if should_abort is not None and (now_p - last_pause_abort) >= 0.5:
+                        last_pause_abort = now_p
+                        if should_abort():
+                            stop_ev.set()
+                            return None
+                    time.sleep(0.15)
+                frames_processed += 1
+                now_mono = time.monotonic()
+                if should_abort is not None and (now_mono - last_abort_check) >= abort_check_sec:
+                    last_abort_check = now_mono
+                    if should_abort():
+                        stop_ev.set()
+                        print(
+                            f"  [{session.session_id}] paused: active game recording detected; will resume once idle.",
+                            flush=True,
+                        )
+                        return None
+                pct = min(99.0, 100.0 * frames_processed / expected_frames)
+                if on_progress is not None and (now_mono - last_ui_progress) >= 0.35:
+                    last_ui_progress = now_mono
+                    on_progress(scan_dur_sec * (pct / 100.0), max(1.0, scan_dur_sec), raw_hits)
+                if pct >= next_progress_pct and session.duration_sec >= 120.0:
+                    print(
+                        f"  [{session.session_id}] {pct:.0f}% | ocr={detector.frames_ocr} | raw_hits={raw_hits}",
+                        flush=True,
+                    )
+                    next_progress_pct += 15.0
+                hits = detector.detect_frame(t_sec, crop, tag=session.session_id, stream_id=stream_id)
+                raw_hits += len(hits)
+                events.extend(hits)
+        finally:
+            gen.close()
+
+        if interrupted():
+            return None
+        if session.is_deleted:
+            raise SessionDeletedError
+
+        windows = merge(events)
+        through = session.video_chunks[block_end - 1][0]
+        more_to_come = block_end < total_chunks or session.is_growing
+        if more_to_come and windows and windows[-1].events[-1].time_sec + fight_gap >= session.chunk_start_sec(block_end):
+            # This fight may still go on, so leave all of it to the next block (or the next scan).
+            first_sec = windows.pop().events[0].time_sec
+            events = [ev for ev in events if ev.time_sec >= first_sec]
+            resume_idx = max(start_chunk_index, session.chunk_index_for_time(first_sec) - 1)
+            through = session.video_chunks[resume_idx][0] - 1
+        else:
+            events = []
+
+        own_windows: list[ClipWindow] = []
+        for win in windows:
+            own_events: list[Event] = []
+            for ev in win.events:
+                if interrupted():  # every check takes about half a second
+                    return None
+                if not _is_spectated(session, ev.time_sec):
+                    own_events.append(ev)
+            own_windows += merge(own_events) if len(own_events) < len(win.events) else [win]
+
+        block_results: list[tuple[ClipWindow, Path | None]] = []
+        for win in own_windows:
+            while pause_event is not None and pause_event.is_set():
+                if interrupted():
+                    return None
+                time.sleep(0.15)
+            if interrupted():
+                return None
+            ev_desc = ", ".join(f"{e.kind}@{e.time_sec:.1f}s" for e in win.events)
+            if dry_run:
+                print(f"  [dry-run] {win.start_sec:.1f}s..{win.end_sec:.1f}s ({win.end_sec - win.start_sec:.1f}s): {ev_desc}")
+                block_results.append((win, None))
+                continue
+
+            session_dir = output_dir / session_output_folder_name(session)
+            if session_dir.exists() and is_reparse_point(session_dir):
+                raise OSError(f"Refusing to export into a symlink or junction folder: {session_dir}")
+            # Below 0 when Steam deleted the first seconds before the fight (or the recording starts with it).
+            wanted_start = win.events[0].time_sec - pre_sec
+            out_path = session_dir / _clip_filename(session, replace(win, start_sec=wanted_start))
+            if not session.video_chunks[session.chunk_index_for_time(win.events[-1].time_sec)][1].exists():
+                lost += 1
+                print(f"  lost {out_path.name}: Steam already deleted this part of the recording | {ev_desc}", flush=True)
+                if on_clip_lost is not None:
+                    on_clip_lost(win)
+                continue
+            if wanted_start < 0 < session.deleted_head_sec and out_path.exists():
+                exported: Path | None = out_path  # the clip saved earlier still has its full start
+            else:
+                exported = export_clip(session, win.start_sec, win.end_sec, out_path, cancel_event=stop_event)
+            if exported is None:
+                return None
+            size_mb = exported.stat().st_size / (1024 * 1024)
+            print(
+                f"  saved {session_dir.name}/{exported.name} ({win.end_sec - win.start_sec:.1f}s, {size_mb:.1f} MB) | {ev_desc}"
+            )
+            if on_clip_saved is not None:
+                on_clip_saved(win, exported)
+            block_results.append((win, exported))
+
+        results += block_results
+        if on_checkpoint is not None and through > done_through:
+            on_checkpoint(through, block_results)
+            done_through = through
+
+    if on_progress is not None:
+        on_progress(scan_dur_sec, max(1.0, scan_dur_sec), raw_hits)
     dt = time.perf_counter() - t0
     print(
         f"[{session.session_id}] {session.duration_sec / 60:.1f} min ({speed_mode}, {len(session.video_chunks)} chunks) "
         f"scanned in {dt:.1f}s (frames={detector.frames_seen}, ocr={detector.frames_ocr}, "
         f"tpl_skip={detector.frames_template_skipped}, static_skip={detector.frames_static_skipped}) "
-        f"-> {len(windows)} clip(s)",
+        f"-> {len(results)} clip(s)",
         flush=True,
     )
-
-    results: list[tuple[ClipWindow, Path | None]] = []
-    for win in windows:
-        while pause_event is not None and pause_event.is_set():
-            if (should_abort is not None and should_abort()) or (stop_event is not None and stop_event.is_set()):
-                return None
-            time.sleep(0.15)
-        if (should_abort is not None and should_abort()) or (stop_event is not None and stop_event.is_set()):
-            return None
-        ev_desc = ", ".join(f"{e.kind}@{e.time_sec:.1f}s" for e in win.events)
-        if dry_run:
-            print(f"  [dry-run] {win.start_sec:.1f}s..{win.end_sec:.1f}s ({win.end_sec - win.start_sec:.1f}s): {ev_desc}")
-            results.append((win, None))
-            continue
-
-        session_dir = output_dir / session_output_folder_name(session)
-        if session_dir.exists() and is_reparse_point(session_dir):
-            raise OSError(f"Refusing to export into a symlink or junction folder: {session_dir}")
-        out_path = session_dir / _clip_filename(session, win)
-        exported = export_clip(session, win.start_sec, win.end_sec, out_path, cancel_event=stop_event)
-        if exported is None:
-            return None
-        size_mb = exported.stat().st_size / (1024 * 1024)
-        print(
-            f"  saved {session_dir.name}/{exported.name} ({win.end_sec - win.start_sec:.1f}s, {size_mb:.1f} MB) | {ev_desc}"
-        )
-        if on_clip_saved is not None:
-            on_clip_saved(win, exported)
-        results.append((win, exported))
-
+    logger.info(
+        "Scan finished: %s, %d chunks, %d events, %d clips, %d lost clips, %.0f s",
+        session.session_id,
+        total_chunks - start_chunk_index,
+        sum(len(win.events) for win, _ in results),
+        len(results),
+        lost,
+        dt,
+    )
     return results
+
+
+def scan_and_record(
+    scan: Callable[..., list[tuple[ClipWindow, Path | None]] | None],
+    session: SteamSession,
+    cache: SessionCache,
+    output_dir: Path,
+    detector: ApexDetector,
+    *,
+    force: bool = False,
+    record: bool = True,
+    speed_mode: str,
+    **options,
+) -> list[tuple[ClipWindow, Path | None]] | None:
+    """Scan the part of a session that is not scanned yet (everything with force) and record each finished block.
+
+    scan is scan_session, passed in so that every caller's own name for it can be patched in tests.
+    """
+    # Stopping a forced re-scan half-way must not make a finished session look unscanned: record it once at the end.
+    at_end = force and cache.get(session.session_id) is not None
+    done_through: int | None = None
+
+    def save(through: int, results: list[tuple[ClipWindow, Path | None]]) -> None:
+        cache.record(
+            session,
+            speed_mode=speed_mode,
+            windows=[w for w, _ in results],
+            clip_paths=[p for _, p in results],
+            through_chunk_num=through,
+        )
+
+    def on_checkpoint(through: int, results: list[tuple[ClipWindow, Path | None]]) -> None:
+        nonlocal done_through
+        done_through = through
+        if not at_end:
+            save(through, results)
+
+    res = scan(
+        session,
+        output_dir,
+        detector,
+        start_chunk_index=0 if force else cache.resume_index(session),
+        speed_mode=speed_mode,
+        on_checkpoint=on_checkpoint if record else None,
+        **options,
+    )
+    if at_end and res is not None and done_through is not None:
+        cache.remove(session.session_id)  # everything was scanned again, so do not add to the old entry
+        save(done_through, res)
+    return res
+
+
+def _scan_options(args: argparse.Namespace, cfg: AppConfig) -> dict:
+    return {
+        "fps": _clamp_float(args.fps, cfg.fps, 0.25, 10.0),
+        "pre_sec": _clamp_float(args.pre, cfg.pre_sec, 1.0, 300.0),
+        "post_sec": _clamp_float(args.post, cfg.post_sec, 1.0, 120.0),
+        "merge_gap": _clamp_float(args.merge_gap, cfg.merge_gap, 1.0, 300.0),
+        "speed_mode": args.speed,
+        "decode_device": args.device,
+        "workers": _clamp_int(args.workers, cfg.decode_workers, 0, 8),
+        "allow_hardware_probe": cfg.allow_hardware_detection,
+    }
 
 
 def _run_scan(args: argparse.Namespace) -> int:
     cfg = load_config()
-    fps = _clamp_float(args.fps, cfg.fps, 0.25, 10.0)
-    pre_sec = _clamp_float(args.pre, cfg.pre_sec, 1.0, 300.0)
-    post_sec = _clamp_float(args.post, cfg.post_sec, 1.0, 120.0)
-    merge_gap = _clamp_float(args.merge_gap, cfg.merge_gap, 1.0, 300.0)
-    workers = _clamp_int(args.workers, cfg.decode_workers, 0, 8)
+    options = _scan_options(args, cfg)
     output_dir = Path(args.output_dir)
     cache = SessionCache(output_dir)
 
@@ -232,6 +387,7 @@ def _run_scan(args: argparse.Namespace) -> int:
             return 0
 
     total_clips = 0
+    failed = 0
     detector = ApexDetector(
         debug_dir=Path(args.debug_dir) if args.debug_dir else None,
         allow_hardware_probe=cfg.allow_hardware_detection,
@@ -242,55 +398,32 @@ def _run_scan(args: argparse.Namespace) -> int:
             print(f"[{sess.session_id}] already cached (up to chunk {cache.last_chunk(sess.session_id)}); skipping.")
             continue
 
-        start_idx = 0
-        min_event_sec = 0.0
-        if not args.force and not args.dry_run and st == "partial":
-            last_done = cache.last_chunk(sess.session_id)
-            first_new = next(
-                (i for i, (num, _) in enumerate(sess.video_chunks) if num > last_done),
-                len(sess.video_chunks),
+        try:
+            res = scan_and_record(
+                scan_session,
+                sess,
+                cache,
+                output_dir,
+                detector,
+                force=args.force or args.dry_run,
+                record=not args.dry_run and not args.target,
+                dry_run=args.dry_run,
+                **options,
             )
-            min_event_sec = sess.chunk_start_sec(first_new)
-            start_idx = max(0, first_new - 10)
-
-        detector._prev_gray_by_stream.clear()
-        res = scan_session(
-            sess,
-            output_dir,
-            detector,
-            fps=fps,
-            pre_sec=pre_sec,
-            post_sec=post_sec,
-            merge_gap=merge_gap,
-            start_chunk_index=start_idx,
-            min_event_sec=min_event_sec,
-            dry_run=args.dry_run,
-            speed_mode=args.speed,
-            decode_device=args.device,
-            workers=workers,
-            allow_hardware_probe=cfg.allow_hardware_detection,
-        )
+        except Exception as exc:
+            print(f"[{sess.session_id}] failed: {exc}", flush=True)
+            failed += 1
+            continue
         if res is not None:
             total_clips += len(res)
-            if not args.dry_run and not args.target:
-                cache.record(
-                    sess,
-                    speed_mode=args.speed,
-                    windows=[w for w, _ in res],
-                    clip_paths=[p for _, p in res],
-                )
 
-    print(f"Done. Total clips: {total_clips}")
-    return 0
+    print(f"Done. Total clips: {total_clips}" + (f" ({failed} recording(s) failed)" if failed else ""))
+    return 1 if failed else 0
 
 
 def _run_watch(args: argparse.Namespace) -> int:
     cfg = load_config()
-    fps = _clamp_float(args.fps, cfg.fps, 0.25, 10.0)
-    pre_sec = _clamp_float(args.pre, cfg.pre_sec, 1.0, 300.0)
-    post_sec = _clamp_float(args.post, cfg.post_sec, 1.0, 120.0)
-    merge_gap = _clamp_float(args.merge_gap, cfg.merge_gap, 1.0, 300.0)
-    workers = _clamp_int(args.workers, cfg.decode_workers, 0, 8)
+    options = _scan_options(args, cfg)
     poll_sec = _clamp_float(args.poll_sec, cfg.poll_sec, 2.0, 300.0)
     idle_sec = _clamp_float(args.idle_sec, cfg.idle_sec, 5.0, 3600.0)
     recordings_dir = Path(args.recordings_dir)
@@ -304,6 +437,7 @@ def _run_watch(args: argparse.Namespace) -> int:
         return time.time() - latest_any_recording_mtime(recordings_dir) < idle_sec
 
     waiting_logged = False
+    failed: dict[str, tuple[int, float]] = {}  # session_id -> (failures in a row, time of the next try)
     try:
         while True:
             global_idle = time.time() - latest_any_recording_mtime(recordings_dir)
@@ -321,7 +455,7 @@ def _run_watch(args: argparse.Namespace) -> int:
                 pending = [
                     sess
                     for sess in discover_sessions(recordings_dir, app_id=APEX_APP_ID)
-                    if cache.status(sess) != "cached"
+                    if cache.status(sess) != "cached" and time.monotonic() >= failed.get(sess.session_id, (0, 0.0))[1]
                 ]
                 if pending and not should_abort():
                     detector = ApexDetector(
@@ -329,43 +463,25 @@ def _run_watch(args: argparse.Namespace) -> int:
                         allow_hardware_probe=cfg.allow_hardware_detection,
                     )
                     for sess in pending:
-                        last_done = cache.last_chunk(sess.session_id)
-                        start_idx = 0
-                        min_event_sec = 0.0
-                        if last_done >= 0:
-                            first_new = next(
-                                (i for i, (num, _) in enumerate(sess.video_chunks) if num > last_done),
-                                len(sess.video_chunks),
+                        try:
+                            res = scan_and_record(
+                                scan_session,
+                                sess,
+                                cache,
+                                output_dir,
+                                detector,
+                                should_abort=should_abort,
+                                **options,
                             )
-                            min_event_sec = sess.chunk_start_sec(first_new)
-                            start_idx = max(0, first_new - 10)
-
-                        detector._prev_gray_by_stream.clear()
-                        res = scan_session(
-                            sess,
-                            output_dir,
-                            detector,
-                            fps=fps,
-                            pre_sec=pre_sec,
-                            post_sec=post_sec,
-                            merge_gap=merge_gap,
-                            start_chunk_index=start_idx,
-                            min_event_sec=min_event_sec,
-                            dry_run=False,
-                            speed_mode=args.speed,
-                            decode_device=args.device,
-                            workers=workers,
-                            allow_hardware_probe=cfg.allow_hardware_detection,
-                            should_abort=should_abort,
-                        )
+                        except Exception as exc:
+                            tries = failed.get(sess.session_id, (0, 0.0))[0] + 1
+                            wait_min = min(30, 2 ** (tries - 1))
+                            failed[sess.session_id] = (tries, time.monotonic() + 60 * wait_min)
+                            print(f"[{sess.session_id}] failed: {exc}. Next try in {wait_min} min.", flush=True)
+                            continue
                         if res is None:
                             break
-                        cache.record(
-                            sess,
-                            speed_mode=args.speed,
-                            windows=[w for w, _ in res],
-                            clip_paths=[p for _, p in res],
-                        )
+                        failed.pop(sess.session_id, None)
 
             if args.once:
                 return 0
