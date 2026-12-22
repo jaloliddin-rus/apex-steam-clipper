@@ -260,7 +260,7 @@ class SoundWatcher(QObject):
         self._asked = threading.Event()
         self._silence = threading.Event()
         self._state = ""
-        self._recording = False
+        self.recording = False
         self._output = ""  # the output that was checked last
         self._used = False  # has any program used the output since then? If not, nothing can have changed.
         self._checked_at = -math.inf
@@ -295,7 +295,7 @@ class SoundWatcher(QObject):
                 recording = time.time() - latest_any_recording_mtime(Path(self._recordings_dir())) < 10.0
                 self._tick(now, recording)
             except Exception as exc:  # whatever happened, the status must not stay green
-                if self._state in ("bad", "waiting") and not self._recording:
+                if self._state in ("bad", "waiting") and not self.recording:
                     self._report(self._state, now)  # for example unplugged during the check; the steps still count
                 else:
                     if self._state != "unknown":
@@ -305,8 +305,8 @@ class SoundWatcher(QObject):
             self._wake.clear()
 
     def _tick(self, now: float, recording: bool) -> None:
-        started, ended = recording and not self._recording, self._recording and not recording
-        self._recording = recording
+        started, ended = recording and not self.recording, self.recording and not recording
+        self.recording = recording
         asked, silence = self._asked.is_set(), self._silence.is_set()
         self._asked.clear()
         self._silence.clear()

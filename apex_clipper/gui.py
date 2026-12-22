@@ -1877,7 +1877,8 @@ class MainWindow(QMainWindow):
         self._warnings: list[tuple[str, str]] = []  # (kind, message), newest last
         self._sound_state = "unknown"
         self._sound_checked_at = ""
-        self._sound_alarmed = False  # stays set until the sound works again
+        self._steps_shown = False  # for the fault that is there now
+        self._after_alarm = False  # the player closes the game after an alarm and waits for Sound OK
         self._game_audio_only = False
         self._last_steam_file_sig: tuple[str, int, int] | None = None
         self._last_steam_gate_state: str = ""
@@ -5044,35 +5045,37 @@ class MainWindow(QMainWindow):
             _repolish(self.btn_sound)
         self.sound_dialog.show_state(kind, headline, text, self._sound_checked_at)
 
+    def _show_sound_dialog(self) -> None:
+        self.sound_dialog.hide()  # Windows hides it together with a minimized app, then show() alone does nothing
+        self.sound_dialog.show()
+
+    def _nothing_in_front(self) -> bool:
+        """No window over a game, a film or the lock screen."""
+        return not self.sound.recording and screen_is_free()
+
     def _open_sound_dialog(self) -> None:
         self._update_steam_warning_banner()  # reads Steam's sound setting again
-        self.sound_dialog.show()
+        self._show_sound_dialog()
         self.sound_dialog.raise_()
         self.sound_dialog.activateWindow()
 
     def _on_sound_checked(self, state: str, checked_at: str) -> None:
         before, self._sound_state, self._sound_checked_at = self._sound_state, state, checked_at
         self._show_sound_state()
-        if state == "bad_now" and before != state:
-            # No window here: it could cover the game.
-            self._sound_alarm("Steam is recording without sound. Close Apex, wait for Sound OK, then start Apex again.")
-        elif state == "bad" and not self._sound_alarmed:
-            self._sound_alarmed = True
-            self._show_sound_problem()
-        elif state in ("ok", "repaired"):
-            self._sound_alarmed = False
-            if before == "bad_now" and screen_is_free():
-                self.sound_dialog.show()  # the player closed Apex after the alarm and waits for this
-
-    def _show_sound_problem(self) -> None:
-        """Alarm and steps, as soon as no game, film or lock screen is in front."""
-        if self._quitting or self._sound_state != "bad":
-            return
-        if not screen_is_free():
-            QTimer.singleShot(5000, self._show_sound_problem)
-            return
-        self._sound_alarm("Your next recording will have no sound. Apex Clipper shows what to do.")
-        self.sound_dialog.show()
+        if state not in ("bad", "unknown"):
+            self._steps_shown = False  # if it is still bad after a game or after plugging in again, show them again
+        if state == "bad_now":
+            self._after_alarm = True
+            if before != state:
+                self._sound_alarm("Steam is recording without sound. Close Apex, wait for Sound OK, then start Apex again.")
+        elif state == "bad" and not self._steps_shown and self._nothing_in_front():  # if not now, then in 5 seconds
+            self._steps_shown = True
+            self._sound_alarm("Your next recording will have no sound. Apex Clipper shows what to do.")
+            self._show_sound_dialog()
+        elif state in ("ok", "repaired") and self._after_alarm:
+            self._after_alarm = False
+            if self._nothing_in_front():
+                self._show_sound_dialog()
 
     def _sound_alarm(self, message: str) -> None:
         threading.Thread(target=play_alarm, daemon=True).start()

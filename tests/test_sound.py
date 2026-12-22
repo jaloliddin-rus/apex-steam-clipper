@@ -264,7 +264,6 @@ class SoundWindowTests(unittest.TestCase):
         self.alarm = self.enterContext(patch.object(gui, "play_alarm"))
         self.toast = self.enterContext(patch.object(QSystemTrayIcon, "showMessage"))
         self.enterContext(patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True))
-        self.later = self.enterContext(patch.object(gui.QTimer, "singleShot"))
         cfg = AppConfig(recordings_dir=root, output_dir=str(Path(root) / "clips"), tray_hint_shown=True)
         self.win = gui.MainWindow(cfg, start_worker=False)
         self.addCleanup(self.win.shutdown_for_quit)
@@ -308,21 +307,50 @@ class SoundWindowTests(unittest.TestCase):
         self.report("bad")  # it can happen again another day
         self.assertEqual(self.alarms(), 2)
 
-    def test_window_waits_until_nothing_fills_the_screen(self) -> None:
-        self.free.return_value = False
+    def test_no_window_over_a_game_or_a_film_but_soon_after_it(self) -> None:
+        for in_front in ("film", "game"):
+            with self.subTest(in_front):
+                self.alarm.reset_mock()
+                self.report("ok")
+                self.free.return_value, self.win.sound.recording = in_front != "film", in_front == "game"
+                self.report("bad")
+                self.report("unknown")  # one failed check must not cancel the alarm that is still to come
+                self.report("bad")
+                self.assertEqual(self.alarms(), 0)
+                self.assertFalse(self.dialog.isVisible())
+                self.free.return_value, self.win.sound.recording = True, False
+                self.report("bad")
+                self.assertEqual(self.alarms(), 1)
+                self.assertTrue(self.dialog.isVisible())
+
+                self.dialog.close()
+                self.report("bad_now")
+                self.free.return_value, self.win.sound.recording = in_front != "film", in_front == "game"
+                self.report("ok")
+                self.assertFalse(self.dialog.isVisible())
+                self.free.return_value, self.win.sound.recording = True, False
+
+    def test_steps_come_again_when_they_are_needed_again(self) -> None:
         self.report("bad")
-        self.assertEqual(self.alarms(), 0)
-        self.assertFalse(self.dialog.isVisible())
-        self.assertEqual(self.later.call_args.args, (5000, self.win._show_sound_problem))
-        self.free.return_value = True
-        self.win._show_sound_problem()
-        self.assertEqual(self.alarms(), 1)
-        self.assertTrue(self.dialog.isVisible())
         self.dialog.close()
-        self.report("ok")
-        self.win._show_sound_problem()  # a late timer after the sound works again
+        self.report("unknown")
+        self.report("bad")
+        self.assertFalse(self.dialog.isVisible())  # the same fault, the player has seen the steps
         self.assertEqual(self.alarms(), 1)
-        self.assertFalse(self.dialog.isVisible())
+        self.report("bad_now")  # he played all the same, heard the alarm and closed the game
+        self.report("bad")
+        self.assertTrue(self.dialog.isVisible())
+        self.assertEqual(self.alarms(), 3)
+        self.dialog.close()
+        self.report("waiting")
+        self.report("bad")  # plugging in again did not help
+        self.assertTrue(self.dialog.isVisible())
+
+    def test_window_appears_although_windows_hid_it_with_the_minimized_app(self) -> None:
+        self.win.btn_sound.click()
+        with patch.object(self.dialog, "hide") as hide:  # Qt still thinks that the window is open
+            self.report("bad")
+        hide.assert_called_once()
 
     def test_during_a_game_only_the_alarm_and_the_good_news_after_it(self) -> None:
         self.report("ok")
@@ -331,10 +359,14 @@ class SoundWindowTests(unittest.TestCase):
         self.assertEqual(self.alarms(), 1)
         self.assertFalse(self.dialog.isVisible())
         self.assertIn("Close Apex", self.toast.call_args.args[1])
+        self.report("no_output")  # unplugged for a moment
         self.report("repaired")
         self.assertTrue(self.dialog.isVisible())
         self.assertIn("You can start Apex", self.dialog.lbl_text.text())
         self.assertEqual(self.alarms(), 1)
+        self.dialog.close()
+        self.report("ok")
+        self.assertFalse(self.dialog.isVisible())  # good news only once
 
     def test_silence_during_a_game_reaches_the_sound_check(self) -> None:
         with patch.object(self.win.sound, "report_silence") as silence:
