@@ -105,7 +105,7 @@ No Python installation is required for the standalone Windows download.
   - `%APPDATA%\ApexClipper\config.json` — app settings
   - `%APPDATA%\ApexClipper\apex_clipper.lock` — single-instance lock
   - `%APPDATA%\ApexClipper\logs\apex_clipper.log` (and `.1`–`.3`) — rotating troubleshooting logs
-  - `%APPDATA%\ApexClipper\steam_backups\` — automatic Steam `localconfig.vdf` backups
+  - `%APPDATA%\ApexClipper\steam_backups\` — automatic Steam `localconfig.vdf` backups. **Private, do not share:** these are full copies of Steam's settings file, including Steam authorization data and friends' names. Leave this folder out when you report a problem
   - Inside your Exported Clips folder: per-session subfolders (for example, `2026-12-17_14-30-12/`) containing exported `.mp4` clips, plus `.thumbs/` preview images, `durations.json` and `no_sound.json`, and `.clipper_state.json` in the main folder (stores only chunk progress and event timestamps/types — never opponent gamer tags)
   - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
 
