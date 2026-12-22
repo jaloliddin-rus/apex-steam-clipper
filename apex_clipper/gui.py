@@ -1967,8 +1967,8 @@ class MainWindow(QMainWindow):
         self.btn_sound.clicked.connect(self._open_sound_dialog)
         h_lay.addWidget(self.btn_sound)
         self.sound_dialog = SoundDialog(self)
-        self.sound_dialog.btn_settings.clicked.connect(self.sound_dialog.close)
-        self.sound_dialog.btn_settings.clicked.connect(self._open_steam_settings_section)
+        self.sound_dialog.btn_check.clicked.connect(self._update_steam_warning_banner)
+        self.sound_dialog.btn_settings.clicked.connect(self._open_audio_source_setting)
         self._show_sound_state()
 
         self.btn_go_sessions = QPushButton("Scan Sessions...")
@@ -4760,14 +4760,15 @@ class MainWindow(QMainWindow):
         self._update_hardware_summary_label(acc)
 
     def _update_steam_warning_banner(self) -> None:
-        primary = self._steam_accounts[0] if self._steam_accounts else None
+        pgr = None
         try:
-            pgr = read_game_recording_settings(primary.localconfig_path) if primary else None
+            accounts = self._steam_accounts or list_steam_accounts()  # not loaded before the window was open once
+            if accounts:
+                primary = accounts[0]
+                pgr = read_game_recording_settings(primary.localconfig_path)
         except Exception:
-            pgr = None
-        self._game_audio_only = (
-            pgr is not None and pgr.is_recording_apex_in_background and pgr.audio_option == AUDIO_GAME_ONLY
-        )
+            pass
+        self._game_audio_only = pgr is not None and pgr.mode != MODE_OFF and pgr.audio_option == AUDIO_GAME_ONLY
         self._show_sound_state()
         if pgr is None or self._steam_banner_dismissed:
             self.steam_banner.setVisible(False)
@@ -5053,6 +5054,13 @@ class MainWindow(QMainWindow):
         """No window over a game, a film or the lock screen."""
         return not self.sound.recording and screen_is_free()
 
+    def _open_audio_source_setting(self) -> None:
+        self.sound_dialog.close()
+        if not self.isVisible() or self.isMinimized():
+            self.restore_window()
+        self.btn_steam_advanced.setChecked(True)  # the Audio Source is in this part
+        self._open_steam_settings_section()
+
     def _open_sound_dialog(self) -> None:
         self._update_steam_warning_banner()  # reads Steam's sound setting again
         self._show_sound_dialog()
@@ -5075,6 +5083,7 @@ class MainWindow(QMainWindow):
         elif state in ("ok", "repaired") and self._after_alarm:
             self._after_alarm = False
             if self._nothing_in_front():
+                self._update_steam_warning_banner()  # not green if Steam records game audio only
                 self._show_sound_dialog()
 
     def _sound_alarm(self, message: str) -> None:

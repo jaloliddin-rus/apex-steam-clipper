@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 import wave
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from apex_clipper import gui, sound
 from apex_clipper.config import AppConfig
+from apex_clipper.steam_config import SteamAccount
 from tests import real_play_alarm
 
 WRONG = 2**32 * 0.01  # 497 days ahead
@@ -390,21 +391,34 @@ class SoundWindowTests(unittest.TestCase):
         self.assertEqual(self.alarms(), 0)
 
     def test_game_audio_only_is_never_shown_as_ok(self) -> None:
-        self.report("ok")
-        settings = gui.SteamGameRecordingSettings(mode=gui.MODE_BACKGROUND, audio_option=gui.AUDIO_GAME_ONLY)
-        self.win._steam_accounts = [Mock(account_name="x")]
-        self.win._steam_banner_dismissed = True
-        with patch.object(gui, "read_game_recording_settings", return_value=settings):
-            self.win.btn_sound.click()
-        self.assertEqual((self.win.btn_sound.text(), self.win.btn_sound.objectName()), ("Check sound", "WarnBtn"))
-        self.assertFalse(self.dialog.btn_settings.isHidden())
-        self.dialog.btn_settings.click()
-        self.assertEqual(self.win.tabs.currentIndex(), 2)
-        self.assertFalse(self.dialog.isVisible())
-        settings.audio_option = 1
-        with patch.object(gui, "read_game_recording_settings", return_value=settings):
-            self.win._update_steam_warning_banner()
-        self.assertEqual(self.win.btn_sound.text(), "Sound OK")
+        settings = gui.SteamGameRecordingSettings(audio_option=gui.AUDIO_GAME_ONLY)
+        self.enterContext(patch.object(gui, "read_game_recording_settings", return_value=settings))
+        self.enterContext(patch.object(gui, "check_steam_write_ready", return_value=(False, "steam_running")))
+        account = SteamAccount("1", Path("localconfig.vdf"), Path("gamerecordings"))
+        self.enterContext(patch.object(gui, "list_steam_accounts", return_value=[account]))
+        for mode in (gui.MODE_BACKGROUND, gui.MODE_MANUAL):
+            with self.subTest(mode=mode):
+                settings.mode, settings.audio_option = mode, gui.AUDIO_GAME_ONLY
+                win = gui.MainWindow(self.win.cfg, start_worker=False, defer_initial_load=True)  # started in the tray
+                self.addCleanup(win.shutdown_for_quit)
+                for state in ("ok", "bad_now", "ok"):  # alarm in a game, and the player waits for the window
+                    win.sound.checked.emit(state, "20:01")
+                dialog = win.sound_dialog
+                self.assertTrue(dialog.isVisible())
+                self.assertEqual((win.btn_sound.text(), win.btn_sound.objectName()), ("Check sound", "WarnBtn"))
+                dialog.btn_settings.click()
+                self.assertFalse(dialog.isVisible())
+                self.assertTrue(win.isVisible())
+                self.assertEqual(win.tabs.currentIndex(), 2)
+                self.assertTrue(win.cmb_steam_audio.isVisible())
+
+                win.btn_sound.click()
+                self.assertEqual(dialog.lbl_headline.text(), "Apex sound may be missing")
+                settings.audio_option = 1  # changed in Steam while the window is open
+                dialog.btn_check.click()
+                self.assertEqual((win.btn_sound.text(), dialog.lbl_headline.text()), ("Sound OK", "Sound OK"))
+                self.assertTrue(dialog.btn_settings.isHidden())
+                win.hide()
 
     def test_check_now_button_and_tray_message_lead_to_the_check(self) -> None:
         with patch.object(sound.SoundWatcher, "check_now") as check:
