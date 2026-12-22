@@ -175,14 +175,30 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.tick(100), "ok")
         self.assertEqual(self.tick(200, playing=True), "ok")
 
-    def test_silence_that_steam_recorded_counts_only_during_a_game(self) -> None:
+    def test_quiet_game_is_no_fault_unless_the_time_stamps_are_wrong_too(self) -> None:
         self.tick(0)
-        self.watcher.report_silence()
-        self.assertEqual(self.tick(5), "ok")
         self.tick(10, playing=True)
         self.watcher.report_silence()
-        self.assertEqual(self.tick(15, playing=True), "bad_now")
-        self.assertEqual(self.tick(20), "ok")
+        self.assertEqual(self.tick(150, playing=True), "ok")  # for example a muted menu
+        checks = self.output.checks
+        self.tick(155, playing=True)
+        self.assertEqual(self.output.checks, checks)  # one look per report
+        self.output.error = WRONG
+        self.watcher.report_silence()
+        self.assertEqual(self.tick(600, playing=True), "bad_now")
+
+    def test_silence_soon_after_a_repair_means_that_it_came_too_late(self) -> None:
+        self.output.error = WRONG  # and Steam does not say that a game is open
+        self.assertEqual(self.tick(0), "repaired")
+        self.assertEqual(self.tick(40, playing=True), "ok")
+        self.watcher.report_silence()
+        self.assertEqual(self.tick(200, playing=True), "bad_now")
+
+        self.output.error = WRONG
+        self.assertEqual(self.tick(1000), "repaired")
+        self.tick(1040, playing=True)
+        self.watcher.report_silence()  # a quiet moment much later
+        self.assertEqual(self.tick(3000, playing=True), "ok")
 
     def test_no_output_and_a_new_output(self) -> None:
         self.output.id = ""
@@ -315,12 +331,12 @@ class SoundWindowTests(unittest.TestCase):
         with patch.object(self.win.sound, "report_silence") as silence:
             self.win.worker.warning_raised.emit("no_sound_now", "No sound for 2 minutes.")
             silence.assert_called_once()
-            self.toast.assert_not_called()  # the alarm brings its own message
+            self.assertEqual(self.toast.call_args.args[1], "No sound for 2 minutes.")
             self.assertEqual(self.win.lbl_notice.text(), "No sound for 2 minutes.")
             self.win.worker.warning_raised.emit("no_sound", "The new clips may be silent.")
             silence.assert_called_once()
         self.assertEqual(self.win.lbl_notice.text(), "The new clips may be silent.")
-        self.assertEqual(self.toast.call_count, 1)
+        self.assertEqual(self.alarms(), 0)
 
     def test_game_audio_only_is_never_shown_as_ok(self) -> None:
         self.report("ok")

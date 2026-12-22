@@ -293,7 +293,8 @@ class WatcherWorker(QThread):
                     "no_sound_now",
                     name,
                     f"At {time.strftime('%H:%M')} Steam had recorded no sound for 2 minutes. If you could hear Apex, "
-                    "close it, wait until Apex Clipper shows Sound OK, and start Apex again.",
+                    "close it, wait until Apex Clipper shows Sound OK, and start Apex again. "
+                    "If it happens again, choose All system audio as the Audio Source in Settings.",
                 )
 
         gone = self._seen.keys() - names

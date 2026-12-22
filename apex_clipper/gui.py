@@ -5079,10 +5079,9 @@ class MainWindow(QMainWindow):
         self._show_tray_message(message)
 
     def _on_warning(self, kind: str, message: str) -> None:
-        playing = kind == "no_sound_now"
-        if playing:
+        if kind == "no_sound_now":
             kind = "no_sound"
-            self.sound.report_silence()  # leads to the alarm, unless it was already given
+            self.sound.report_silence()  # leads to the alarm if the sound output is the reason
         if kind == "no_sound":  # only the newest of these counts, but every loss stays in the list
             self._warnings = [w for w in self._warnings if w[0] != kind]
         self._warnings.append((kind, message))
@@ -5091,5 +5090,4 @@ class MainWindow(QMainWindow):
             lines = [f"(+{len(lines) - 3} older)", *lines[-3:]]
         self.lbl_notice.setText("\n".join(lines))
         self.notice_bar.setVisible(True)
-        if not playing:
-            self._show_tray_message(message)
+        self._show_tray_message(message)
