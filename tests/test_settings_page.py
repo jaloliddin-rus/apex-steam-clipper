@@ -238,6 +238,7 @@ class SaveButtonTests(SettingsPageCase):
         self.assertEqual(self.status(win), ("App settings saved.", False))
         saved = load_config()
         self.assertEqual((saved.pre_sec, saved.fps, saved.post_sec), (16.0, 1.5, 8.0))
+        self.assertIs(win.worker._cfg, win.cfg)  # Auto-Watch works with it too
         win.sp_pre.stepDown()
         self.assertTrue(win.btn_save_settings.isEnabled())  # 15 was right before, now 16 is saved
         self.assertEqual(win.settings_status.text(), "")
@@ -285,6 +286,14 @@ class SaveButtonTests(SettingsPageCase):
         self.assertFalse(win.cb_autostart.isChecked())
         self.assertFalse(win.btn_save_settings.isEnabled())
         self.assertEqual(self.status(win), ("App settings saved, but not the start with Windows.", True))
+
+    def test_reset_tells_that_it_switches_notifications_on(self) -> None:
+        win = self.window(notify_on_clips=False)
+        self.question.return_value = YES
+        win.btn_reset_defaults.click()
+        self.assertTrue(load_config().notify_on_clips)
+        for text in (self.question.call_args.args[2], win.btn_reset_defaults.toolTip()):
+            self.assertIn("notification", text)
 
 
 class FolderTests(SettingsPageCase):
@@ -958,6 +967,20 @@ class NamesAndTextsTests(SettingsPageCase):
         self.assertIn("scan history", text)
         for key, texts in gui.SETTING_INFO.items():
             self.assertNotRegex(" ".join(texts).lower(), r"\bcache|chunk|idle cooldown", key)
+
+    def test_texts_promise_only_what_happens(self) -> None:
+        for key in ("speed_mode", "decode_device", "decode_workers", "fps"):  # nothing is chosen for the PC without the check
+            text = gui.SETTING_INFO[key][2]
+            self.assertIn("Default: ", text, key)
+            self.assertIn("if you allow the local hardware check", text.lower(), key)
+        self.assertIn("shorter than this", gui.SETTING_INFO["idle_sec"][2])  # 20 seconds are possible too
+
+        win = self.window(speed_mode="turbo", decode_device="cpu")
+        self.assertNotIn("Accurate", win.lbl_app_hw_summary.text())
+        self.assertNotIn("above", win.lbl_hw_summary.text())  # only the button there fills in Steam's values
+        win.cb_allow_hw_detect.click()
+        self.assertIn("'Reset to Recommended'", win.lbl_app_hw_summary.text())
+        self.assertNotIn("Save", win.lbl_app_hw_summary.text())  # saves the page as it is, and is off without a change
 
 
 if __name__ == "__main__":

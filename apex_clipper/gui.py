@@ -1095,8 +1095,8 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Scan Speed Mode",
         "Choose between full accuracy or ultra-fast keyframe scanning.",
         "Controls how closely Apex Clipper checks your recordings.\n\n"
-        "Automatically chosen based on your PC's GPU and CPU (Accurate on GPUs / multi-core PCs, "
-        "Turbo on low-spec CPU-only laptops).\n\n"
+        "Default: Accurate. If you allow the local hardware check, 'Reset to Recommended' chooses what fits your PC "
+        "(Turbo on low-spec CPU-only laptops).\n\n"
         "- Accurate: Uses GPU decoding + visual template matching. Best detection accuracy.\n"
         "- Turbo: Checks only 3-second video keyframes (~4x faster), great for skimming very "
         "long recordings or low-spec PCs, but can miss brief single knocks.",
@@ -1105,14 +1105,16 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "Processing Hardware",
         "Pick which GPU or CPU decodes video frames during scanning.",
         "Selects which graphics card (GPU) or processor (CPU) decodes video frames while scanning.\n\n"
-        "Automatically selected for your PC (uses your dedicated GPU via Direct3D 11, with automatic CPU fallback).\n\n"
+        "Default: Auto. It uses your GPU via Direct3D 11, or the CPU if that does not work. On a PC with two GPUs, "
+        "'Reset to Recommended' chooses the dedicated one if you allow the local hardware check.\n\n"
         "Change this only if you want to force a specific GPU, use your CPU, or troubleshoot a driver issue.",
     ),
     "decode_workers": (
         "Parallel Decode Workers",
         "How many parts of a recording are decoded at the same time.",
         "Sets how many parts of a recording are decoded in parallel.\n\n"
-        "Default: Auto — automatically picks 1, 2, or 4 workers based on your detected GPU, CPU threads, and RAM.\n\n"
+        "Default: Auto. That is 2 workers, or 1, 2, or 4 to fit your GPU, CPU threads, and RAM if you allow the "
+        "local hardware check.\n\n"
         "Lower this to 1 or 2 if your PC feels sluggish during a scan. Higher values finish faster.",
     ),
     "pre_sec": (
@@ -1142,14 +1144,14 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "How long Auto-Watch waits after recording stops before scanning.",
         "How many seconds Auto-Watch waits after Steam has stopped recording before it starts a background scan.\n\n"
         "Default: 180 seconds (3 minutes).\n\n"
-        "So a short break, a crash or a restart of the game does not start a scan.",
+        "So a break, a crash or a restart of the game that is shorter than this does not start a scan.",
     ),
     "fps": (
         "Accurate Mode Sample Rate",
         "How many frames per second Accurate Mode inspects.",
         "How many video frames per second are checked in Accurate Mode.\n\n"
-        "Automatically chosen for your PC (1.0 fps on mid/high PCs, 0.5 fps on entry/low-spec PCs). "
-        "Both reliably catch Apex banners lasting 2.5–4 seconds.\n\n"
+        "Default: 1.0 fps. If you allow the local hardware check, 'Reset to Recommended' chooses what fits your PC "
+        "(0.5 fps on entry/low-spec PCs). Both reliably catch Apex banners lasting 2.5–4 seconds.\n\n"
         "Higher values (1.5–2.0 fps) scan slower with minimal benefit; 0.5 fps reduces CPU/OCR load.",
     ),
     "autostart": (
@@ -2619,7 +2621,7 @@ class MainWindow(QMainWindow):
         self.btn_save_settings.clicked.connect(self._save_settings)
         self.btn_reset_defaults = QPushButton("Reset to Recommended")
         self.btn_reset_defaults.setToolTip(
-            "Reset scan, timing, hardware, and tray settings to the recommended values. "
+            "Reset scan, timing, hardware, notification, and tray settings to the recommended values. "
             "Your folders and the start with Windows stay as they are."
         )
         self.btn_reset_defaults.clicked.connect(self._reset_settings_to_defaults)
@@ -2982,13 +2984,12 @@ class MainWindow(QMainWindow):
             hw = detect_hardware(self.ed_rec_dir.text().strip() or self.cfg.recordings_dir if hasattr(self, "ed_rec_dir") else self.cfg.recordings_dir)
             rec = recommend_app_defaults(hw)
             self.lbl_app_hw_summary.setText(
-                f"Recommended for your PC: {rec['summary']}  ·  Detected: {hw.short_summary()} "
-                "(local in memory only — click 'Reset to Recommended' or 'Save App Settings' to apply)."
+                f"Recommended for your PC: {rec['summary']}  ·  Detected (only in memory): {hw.short_summary()}. "
+                "Click 'Reset to Recommended' to use the recommended values."
             )
         else:
             self.lbl_app_hw_summary.setText(
-                "Local hardware check is OFF — using standard safe defaults (Accurate · Auto GPU · 2 workers · 1 fps). "
-                "Enable above if you want Apex Clipper to suggest defaults for your GPU, CPU, RAM, and screen."
+                "Local hardware check is off. Tick the box to see what fits your GPU, CPU, and RAM."
             )
 
     def _on_hw_permission_toggled(self, checked: bool) -> None:
@@ -4324,7 +4325,7 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "Reset to Recommended Defaults",
-                f"Reset scan, clip timing, hardware, sample rate, and tray settings to {mode_note}?\n\n"
+                f"Reset scan, clip timing, hardware, sample rate, notification, and tray settings to {mode_note}?\n\n"
                 "Your folders and 'Start automatically with Windows' stay as they are.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,  # the Reset button has the keyboard after Save has switched itself off
@@ -4687,7 +4688,8 @@ class MainWindow(QMainWindow):
     def _update_hardware_summary_label(self, acc: SteamAccount | None = None) -> None:
         if not self.cb_allow_hw_detect.isChecked():
             self.lbl_hw_summary.setText(
-                "Local hardware check is off — enable it above or click the button to auto-tune for your GPU, screen, and disk space. Nothing is stored or sent."
+                "Local hardware check is off. Click the button to fill in values that fit your GPU, screen, and disk space. "
+                "Your hardware details are not stored or sent."
             )
             return
         rec_dir: str | Path | None = self.ed_steam_rec_dir.text().strip()
