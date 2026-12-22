@@ -83,7 +83,7 @@ No Python installation is required for the standalone Windows download.
 
 6. **Set up Steam Game Recording for Apex Legends:**
    - Open **Steam → Settings → Game Recording** (or use the **Steam Game Recording** card in Apex Clipper's **Settings** tab while Steam is closed).
-   - Set Recording Mode to **Record in Background** (recommended: long enough for a whole evening, for example **480 min** if you have about 40 GB to spare, **60 fps**, **GPU Hardware Encoding** on, **H.265 / HEVC** for smaller files).
+   - Set Recording Mode to **Record in Background** (recommended: long enough for a whole evening, for example **480 min**, which takes about 35 GB at Medium 1080p or 80 GB at High 1440p, **60 fps**, **GPU Hardware Encoding** on, **H.265 / HEVC** for smaller files).
    - **Important Apex Legends audio tip:** Under **Record audio from**, choose **All system audio**. Steam's default **Game audio only** option can miss Apex Legends game sound.
    - **Why the length matters:** Steam deletes the oldest footage when the limit is full, and all your Apex sessions share that limit. Footage that Steam deleted before a scan cannot be clipped.
    - **Missing sound:** Steam sometimes records silence although you hear the game. Apex Clipper warns you when that happens. Try unplugging and replugging your headset/audio device, or restarting Steam or Windows, then start a new recording.
