@@ -5,15 +5,16 @@ import gc
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QFile, QThread, Signal
 
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
-from apex_clipper.cli import scan_and_record
+from apex_clipper.cli import scan_and_record, session_output_folder_name
 from apex_clipper.clip_info import parse_clip_name, recording_label
-from apex_clipper.config import AppConfig
+from apex_clipper.config import AppConfig, is_reparse_point
 from apex_clipper.detector import ClipWindow
 from apex_clipper.steam import (
     APEX_APP_ID,
@@ -22,12 +23,15 @@ from apex_clipper.steam import (
     discover_sessions,
     latest_any_recording_mtime,
     parse_session,
+    probe_mp4_duration_fast,
     recordings_fingerprint,
     terminate_active_ffmpeg,
 )
 
 logger = logging.getLogger("apex_clipper")
 _NO_FOLDER = "Recordings folder not found. Choose it in Settings."
+# The names that the app gives its clips. A clip that the player copied, edited or renamed never counts as an older copy.
+_OWN_NAME_RE = re.compile(r"apex_[\w-]+?_\d+m\d\ds(?:_\d*(?:wipe|knock|elim|assist)s?)+(?:_new)?\.mp4")
 
 
 def _failure_cause(exc: Exception) -> str:
@@ -73,9 +77,11 @@ def _result_text(saved: int, what: str, lost: int, scanned: int, total: int, err
     return f"No highlights found in {_plain_count(scanned, 'recording')}." if scanned else "Nothing was scanned."
 
 
-def _notes(lost: int, deleted: int) -> str:
+def _notes(replaced: int, lost: int, deleted: int) -> str:
     """What else the player has to know after a scan."""
     text = ""
+    if replaced:
+        text += f" {replaced} older {'copy' if replaced == 1 else 'copies'} went to the Recycle Bin."
     if lost:
         them = "it" if lost == 1 else "them"
         text += f" {_plain_count(lost, 'highlight')} could not be saved because Steam had already deleted {them}."
@@ -88,6 +94,13 @@ def _scan_label(sess: SteamSession, number: int, total: int) -> str:
     """For example: 22 Dec, 02:06 (1 of 3)"""
     label = recording_label(sess.session_id)
     return f"{label} ({number} of {total})" if total > 1 else label
+
+
+def _clip_place(path: Path) -> tuple[str, float, float] | None:
+    """(recording, start, end) in seconds of the recording. None if the app did not name the file or cannot read it."""
+    info = parse_clip_name(path.name) if _OWN_NAME_RE.fullmatch(path.name) else None
+    length = probe_mp4_duration_fast(path) if info else 0.0
+    return (info.recording, info.start_sec, info.start_sec + length) if length > 0 else None
 
 
 class WatcherWorker(QThread):
@@ -370,9 +383,11 @@ class WatcherWorker(QThread):
         should_abort,
         saved_titles: list[str],
         lost_clips: list[ClipWindow],
+        replaced: list[Path],
     ) -> list | None:
         """Scan one session. None means interrupted; the fights finished before that stay saved and recorded."""
         status_txt = f"Scanning {label}"
+        older = self._older_clips(Path(cfg.output_dir), sess, 0 if force else cache.resume_index(sess))
 
         def on_prog(cur: float, tot: float, _hits: int) -> None:
             pct = min(100, int(round(100.0 * cur / max(1.0, tot))))
@@ -382,6 +397,10 @@ class WatcherWorker(QThread):
             info = parse_clip_name(path.name)
             saved_titles.append(info.title if info else win.summary_tag())
             self.clip_saved.emit(str(path), win.marks)
+            moved = self._replace_older_clips(older, sess, win, path)
+            if moved:
+                replaced.extend(moved)
+                self.copies_replaced.emit(str(path), [str(old) for old in moved])
 
         with self._lock:
             self._active_scan_status = status_txt
@@ -423,6 +442,49 @@ class WatcherWorker(QThread):
             with self._lock:
                 self._failed_auto_chunks.pop(sess.session_id, None)
         return res
+
+    def _older_clips(self, output_dir: Path, sess: SteamSession, first_idx: int) -> dict[Path, tuple[str, float, float]]:
+        """The clips that are there before a scan: file -> _clip_place. Only from the part that it scans (again)."""
+        from_sec = (sess.video_chunks[first_idx][0] - 1) * sess.seg_duration
+        older: dict[Path, tuple[str, float, float]] = {}
+        for folder in (output_dir, output_dir / session_output_folder_name(sess)):  # version 0.1.0 used no subfolders
+            if is_reparse_point(folder):
+                break  # never leave the clips folder
+            for path in folder.glob("apex_*.mp4"):
+                place = None if is_reparse_point(path) else _clip_place(path)
+                if place and place[1] >= from_sec:
+                    older[path] = place
+        return older
+
+    def _replace_older_clips(
+        self, older: dict[Path, tuple[str, float, float]], sess: SteamSession, win: ClipWindow, new: Path
+    ) -> list[Path]:
+        """Move older clips to the Recycle Bin if at least half of them is in the new clip. Returns what was moved."""
+        for path in [path for path in older if path.name == new.name]:
+            del older[path]  # this scan has just written it again
+        place = _clip_place(new)
+        first_chunk = sess.video_chunks[sess.chunk_index_for_time(win.start_sec)][1]
+        if place is None or win.cut or win.start_sec < 0 or not first_chunk.exists():
+            return []  # Steam has deleted the start of this fight, so an older clip of it is better
+        moved: list[Path] = []
+        for path, (recording, start, end) in list(older.items()):
+            if recording != place[0] or min(end, place[2]) - max(start, place[1]) < (end - start) / 2:
+                continue
+            if self._move_to_recycle_bin(path):
+                logger.info("%s went to the Recycle Bin, because %s is saved now", path, new.name)
+                del older[path]
+                moved.append(path)
+            else:
+                logger.warning("%s could not be moved to the Recycle Bin, so it stays next to %s", path, new.name)
+        return moved
+
+    def _move_to_recycle_bin(self, path: Path) -> bool:
+        for wait in (0.0, 0.2, 0.3, 0.5):  # it may be open for a moment
+            if self._stop_event.wait(wait):
+                return False
+            if QFile.moveToTrash(str(path)):
+                return True
+        return False
 
     def _unscanned(self, cfg: AppConfig, cache: SessionCache) -> list[SteamSession]:
         """All recordings in the watched folder that are not scanned completely."""
@@ -484,6 +546,7 @@ class WatcherWorker(QThread):
         scanned_count = 0
         deleted_count = 0
         lost_clips: list[ClipWindow] = []
+        replaced: list[Path] = []
         open_fight = False
         rest: list[SteamSession] = []  # not finished when the scan was stopped
         errors: list[Exception] = []
@@ -539,6 +602,7 @@ class WatcherWorker(QThread):
                         should_abort=should_abort,
                         saved_titles=saved_titles,
                         lost_clips=lost_clips,
+                        replaced=replaced,
                     )
                 except SessionDeletedError:
                     deleted_count += 1
@@ -595,7 +659,7 @@ class WatcherWorker(QThread):
             msg = _result_text(saved, what, len(lost_clips), scanned_count, len(sessions), errors)
         if open_fight:
             msg += " The last fight may still be going on, so the next scan will save it."
-        msg += _notes(len(lost_clips), deleted_count)
+        msg += _notes(len(replaced), len(lost_clips), deleted_count)
 
         self.batch_finished.emit(saved, saved_titles, msg)
         self._emit_idle_status()
@@ -670,6 +734,7 @@ class WatcherWorker(QThread):
         self.scanning_changed.emit(True)
         saved_titles: list[str] = []
         lost_clips: list[ClipWindow] = []
+        replaced: list[Path] = []
         abort_reason = ""
         errors: list[Exception] = []
         new_failure = False
@@ -724,6 +789,7 @@ class WatcherWorker(QThread):
                         should_abort=should_abort,
                         saved_titles=saved_titles,
                         lost_clips=lost_clips,
+                        replaced=replaced,
                     )
                 except SessionDeletedError:
                     deleted_count += 1  # _watch_recordings tells the player on the next poll
@@ -778,7 +844,7 @@ class WatcherWorker(QThread):
         if abort_reason == "stop":
             return
         saved = len(saved_titles)
-        notes = _notes(len(lost_clips), deleted_count)
+        notes = _notes(len(replaced), len(lost_clips), deleted_count)
         if abort_reason == "cancel":
             msg = self._stopped_text(cfg, cache, saved)
         elif abort_reason == "paused":
