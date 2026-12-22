@@ -249,7 +249,7 @@ class SoundWatcher(QObject):
     headphones are unplugged), "bad_now" (the running recording is silent), "no_output", "unknown" (could not check).
     """
 
-    checked = Signal(str, str)  # (state, time of the check as HH:MM)
+    checked = Signal(str, str)  # (state, time of the check as HH:MM:SS)
 
     def __init__(self, recordings_dir: Callable[[], str], parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -381,4 +381,4 @@ class SoundWatcher(QObject):
             logger.info("Sound check: %s", state)
         self._state = state
         self._checked_at = now
-        self.checked.emit(state, time.strftime("%H:%M"))
+        self.checked.emit(state, time.strftime("%H:%M:%S"))

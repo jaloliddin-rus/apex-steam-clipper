@@ -1243,7 +1243,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "- 100% local and offline — Apex Clipper is strictly a local clipping tool.\n"
         "- Zero data collection, zero analytics, zero network uploads.\n"
         "- Your hardware details are NEVER saved to config files, caches, or logs.\n\n"
-        "If turned off, Apex Clipper will not check your hardware and will use safe standard defaults.",
+        "If turned off, Apex Clipper checks none of this and uses safe standard defaults.",
     ),
 }
 
@@ -1289,22 +1289,23 @@ _STATE_COLORS = {
     "paused": "#64748b",
     "error": "#ef4444",
 }
+_BEEPS_TEXT = "\n\nThree beeps during a game mean that Steam records it without sound."
 # What the sound check found -> (kind of status, text on the button, headline, explanation)
 _SOUND_TEXTS = {
-    "ok": ("ok", "Sound OK", "Sound OK", "Steam can record your sound. You can start Apex."),
+    "ok": ("ok", "Sound OK", "Sound OK", "Steam can record your sound. You can start Apex." + _BEEPS_TEXT),
     "repaired": (
         "ok",
         "Sound OK",
         "Sound OK",
-        "Windows had given your sound a wrong time, which would have made your next recording silent. "
-        "Apex Clipper has repaired it. You can start Apex.",
+        "Windows had given your sound a wrong time, and then Steam records silence. "
+        "Apex Clipper has repaired it. You can start Apex." + _BEEPS_TEXT,
     ),
     "game_only": (
         "warn",
         "Check sound",
         "Apex sound may be missing",
         "Steam is set to record game audio only, and that can miss Apex. "
-        "Open Settings and choose All system audio as the Audio Source.",
+        "Open Settings, choose All system audio as the Audio Source, and apply it while Steam is closed.",
     ),
     "bad": (
         "off",
@@ -1312,8 +1313,8 @@ _SOUND_TEXTS = {
         "Your next recording will have no sound",
         "Windows gives your sound a wrong time, so Steam throws it away. Apex Clipper could not repair this by itself. "
         "Please do this before you play:\n\n"
-        "1. Close Apex if it is open.\n"
-        "2. Unplug your headphones.\n"
+        "1. Close your game if it is open.\n"
+        "2. Unplug your headphones from the PC (the USB plug, adapter or stick).\n"
         "3. Wait 5 seconds, then plug them in again.\n\n"
         "This window turns green when the sound works. If it stays red, restart the PC.",
     ),
@@ -1327,7 +1328,7 @@ _SOUND_TEXTS = {
         "off",
         "No sound",
         "This recording has no sound",
-        "Close Apex and wait until this window turns green. Then start Apex again.",
+        "Close the game and wait until this window turns green. Then start it again.",
     ),
     "no_output": ("unknown", "Sound: ?", "No headphones or speakers found", "Plug them in, and Apex Clipper checks them."),
     "unknown": ("unknown", "Sound: ?", "Sound not checked yet", "Apex Clipper could not check your sound yet. It keeps trying."),
@@ -1822,10 +1823,11 @@ class SoundDialog(QDialog):
         self.lbl_headline.setText(headline)
         self.lbl_headline.setProperty("steamState", kind)
         _repolish(self.lbl_headline)
-        self.lbl_text.setText(text)
-        self.lbl_checked.setText(f"Last check: {checked_at}" if checked_at else "")
+        self.lbl_checked.setText(f"Updated: {checked_at}" if checked_at else "")
         self.btn_settings.setVisible(headline == _SOUND_TEXTS["game_only"][2])
-        self.adjustSize()
+        if text != self.lbl_text.text():  # otherwise keep the size that the player gave the window
+            self.lbl_text.setText(text)
+            self.adjustSize()
 
 
 class MainWindow(QMainWindow):
@@ -5075,7 +5077,7 @@ class MainWindow(QMainWindow):
         if state == "bad_now":
             self._after_alarm = True
             if before != state:
-                self._sound_alarm("Steam is recording without sound. Close Apex, wait for Sound OK, then start Apex again.")
+                self._sound_alarm("Steam is recording without sound. Close the game, wait for Sound OK, then start it again.")
         elif state == "bad" and not self._steps_shown and self._nothing_in_front():  # if not now, then in 5 seconds
             self._steps_shown = True
             self._sound_alarm("Your next recording will have no sound. Apex Clipper shows what to do.")

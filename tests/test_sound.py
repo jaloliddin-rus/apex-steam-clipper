@@ -295,7 +295,7 @@ class SoundWindowTests(unittest.TestCase):
         self.win.btn_sound.click()
         self.assertTrue(self.dialog.isVisible())
         self.assertEqual(self.dialog.lbl_headline.text(), "Sound OK")
-        self.assertEqual(self.dialog.lbl_checked.text(), "Last check: 20:01")
+        self.assertEqual(self.dialog.lbl_checked.text(), "Updated: 20:01")
         self.assertTrue(self.dialog.btn_settings.isHidden())
         for state in gui._SOUND_TEXTS.keys() - {"game_only"}:  # every state the watcher can report has a text
             self.report(state)
@@ -369,7 +369,7 @@ class SoundWindowTests(unittest.TestCase):
         self.report("bad_now")
         self.assertEqual(self.alarms(), 1)
         self.assertFalse(self.dialog.isVisible())
-        self.assertIn("Close Apex", self.toast.call_args.args[1])
+        self.assertIn("Close the game", self.toast.call_args.args[1])
         self.report("no_output")  # unplugged for a moment
         self.report("repaired")
         self.assertTrue(self.dialog.isVisible())
