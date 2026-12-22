@@ -80,7 +80,7 @@ class DesktopScanTests(unittest.TestCase):
                     if cancel:
                         export.assert_not_called()
                         self.assertIsNone(cache.get(session.session_id))
-                        self.assertEqual(summaries[0][1], "Scan stopped, no clips saved.")
+                        self.assertEqual(summaries[0][1], "Scan stopped, no clips saved. Start it again to finish it.")
                     else:
                         self.assertEqual(decode.call_count, workers)
                         export.assert_called_once()

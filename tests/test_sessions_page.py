@@ -116,8 +116,43 @@ class StopTests(ScanCase):
         w.set_paused(False)
         self.manual(w, FakeDetector(), sess)
         self.manual(w, stop, sess, force=True)  # it counts as scanned already
-        self.assertEqual([msg for _, msg in self.batches],
-                         ["Scan stopped, no clips saved.", "No highlights found in 1 recording.", "Scan stopped, no clips saved."])
+        self.assertEqual([msg for _, msg in self.batches], [
+            "Scan stopped, no clips saved.", "No highlights found in 1 recording.",
+            "Scan stopped, no clips saved. Start it again to finish it.",
+        ])
+
+    def test_scan_now_is_only_named_for_what_it_scans(self) -> None:
+        scanned, saved_in_steam = self.record(), self.record(sid="clip_1172470_20260103_010000")
+        w = self.worker()
+        self.manual(w, FakeDetector(), scanned)
+        self.record(sid=SID2)  # Auto-Watch waits for its turn
+        stop = FakeDetector(hook=lambda sec: sec == 40 and w.cancel_current_scan())
+        for sess, again in ((scanned, True), (saved_in_steam, False)):  # Scan now takes neither of them
+            self.manual(w, stop, sess, force=again)
+            self.assertEqual(self.batches[-1][1], (
+                "Scan stopped, no clips saved. Start it again to finish it. "
+                "Auto-Watch leaves recordings that are not scanned yet alone for now. Click Scan now to scan them."
+            ))
+        self.scan_now(w, FakeDetector())
+        self.assertEqual(self.entry(SID2)[0], 60)
+
+    def test_request_during_the_look_of_auto_watch_comes_first(self) -> None:
+        self.record()
+        w = self.worker()
+        real = worker.discover_sessions
+
+        def look(*args, **kwargs):
+            w.request_scan_new()
+            return real(*args, **kwargs)
+
+        det = FakeDetector()
+        with patch.object(worker, "discover_sessions", look):
+            self.auto(w, det)
+        self.assertEqual((det.seconds, self.batches), ([], []))
+        self.assertTrue(w._requested_new)  # this is what the thread does next
+        w.request_scan_sessions([self.record()])
+        w.cancel_current_scan()
+        self.assertEqual((w._requested_new, w._requested_sessions), (False, []))
 
     def test_closing_the_app_is_not_a_stop(self) -> None:
         w = self.worker()
@@ -130,90 +165,100 @@ class NewRecordingTests(ScanCase):
     STOPPED = "Scan stopped because a new recording started, 1 clip saved. "
     LATER = "Auto-Watch scans the rest after the game."
     AGAIN = "Start the scan again after the game."
+    passed = 0.0  # seconds since the start of the scan
+    games = 0
 
     def steam_writes(self) -> None:
-        """Steam writes in the folder of another game. Every time is later than the one before."""
-        game = self.root / "video" / "bg_42_20260105_010000"
-        game.mkdir(exist_ok=True)
-        self.written = getattr(self, "written", time.time()) + 1.0
-        os.utime(game, (self.written, self.written))
+        """Steam records another game."""
+        folder = self.root / "video" / f"bg_42_2026010{5 + self.games}_010000"
+        folder.mkdir(exist_ok=True)
+        os.utime(folder, (time.time(), time.time()))
 
     def game_ends(self) -> None:
         old = time.time() - 3600.0
-        os.utime(self.root / "video" / "bg_42_20260105_010000", (old, old))
+        os.utime(self.root / "video" / f"bg_42_2026010{5 + self.games}_010000", (old, old))
+        self.games += 1
 
-    def scan(self, w: worker.WatcherWorker, *sessions: SteamSession, writes: tuple[int, ...], force: bool = False) -> FakeDetector:
-        """A manual scan. Steam writes at these seconds of the recording, and a second passes at every look at the clock."""
-        clock = [0.0]
+    def scan(
+        self, w: worker.WatcherWorker, *sessions: SteamSession, writes: range = range(0), next_game: int = -1, force: bool = False
+    ) -> FakeDetector:
+        """A manual scan. Every second of the recording takes a second. In some of them Steam writes, in one another game starts."""
+        start, self.passed = time.time(), 0.0
 
-        def monotonic() -> float:
-            clock[0] += 1.0
-            return clock[0]
+        def hook(sec: int) -> None:
+            self.passed += 1.0
+            if sec == next_game:
+                self.game_ends()
+            if sec in writes:
+                self.steam_writes()
 
-        det = FakeDetector((12, "knock"), hook=lambda sec: sec in writes and self.steam_writes())
-        with patch.object(time, "monotonic", monotonic):
+        det = FakeDetector((12, "knock"), hook=hook)
+        with patch.object(time, "monotonic", lambda: self.passed), patch.object(time, "time", lambda: start + self.passed):
             self.manual(w, det, *sessions, force=force)
         return det
 
     def test_manual_scan_stops_and_auto_watch_does_the_rest_later(self) -> None:
         sessions = self.record(), self.record(sid=SID2)
         w = self.worker()
-        det = self.scan(w, *sessions, writes=(40, 50))
-        self.assertTrue(50 <= det.seconds[-1] < 60, det.seconds[-1])
+        det = self.scan(w, *sessions, writes=range(36, 180))
+        self.assertEqual(det.seconds[-1], 39)  # it looks every 5 seconds
         self.assertEqual(self.batches, [(1, self.STOPPED + self.LATER)])
+        recorded = ("game_active", "A game is being recorded. Auto-Watch looks for new clips after it.")
+        self.assertEqual(self.states[-1], recorded)
         self.auto(w, FakeDetector())
-        self.assertEqual(self.states[-1], ("game_active", "A game is being recorded. New clips come after it."))
+        self.assertEqual(self.states[-1], recorded)
         self.assertEqual(self.entry()[0], 10)
         self.game_ends()
         self.auto(w, FakeDetector())
         self.assertEqual((self.entry()[0], self.entry(SID2)[0]), (60, 60))
 
-    def test_last_write_of_a_game_that_has_ended_does_not_stop_it(self) -> None:
-        self.scan(self.worker(), self.record(), writes=(40,))
-        self.assertEqual(self.batches, [(1, "1 new clip saved.")])
-        self.assertEqual(self.entry()[0], 60)
-
-    def test_recording_that_runs_already_does_not_stop_it(self) -> None:
-        self.record()
+    def test_game_that_runs_already_does_not_stop_it_but_the_next_one_does(self) -> None:
+        sess = self.record()
         self.steam_writes()
-        self.scan(self.worker(), parse_session(self.root / "video" / SID), writes=tuple(range(180)))
+        self.scan(self.worker(), sess, writes=range(180))
         self.assertEqual(self.batches, [(1, "1 new clip saved.")])
+        for sec in (0, 60):  # right after the click, or later
+            with self.subTest(sec=sec):
+                self.steam_writes()
+                det = self.scan(self.worker(), sess, writes=range(180), next_game=sec, force=True)
+                self.assertEqual(det.seconds[-1], sec + 4)
+                self.assertIn("a new recording started", self.batches[0][1])
 
     def test_paused_scan_stops_too(self) -> None:
         w = self.worker()
         w.clip_saved.connect(lambda *_: w.pause_current_scan())
-        sleeps = iter(range(100))
 
         def sleep(_sec: float) -> None:  # only a paused scan sleeps
-            if next(sleeps) < 3:
-                self.steam_writes()
+            self.passed += 1.0
+            self.steam_writes()
 
         with patch.object(time, "sleep", sleep):
-            self.scan(w, self.record(), writes=())
+            self.scan(w, self.record())
         self.assertEqual(self.batches, [(1, self.STOPPED + self.LATER)])
 
     def test_promises_only_what_auto_watch_will_do(self) -> None:
-        sess = self.record()
+        sess, writes = self.record(), range(40, 180)
         w = self.worker()
         w.set_paused(True)
-        self.scan(w, sess, writes=(40, 50))
+        self.scan(w, sess, writes=writes)
         self.assertEqual(self.batches, [(1, self.STOPPED + self.AGAIN)])  # Auto-Watch is off
+        self.assertEqual(self.states[-1], ("paused", "Auto-Watch is off"))
         self.game_ends()
         w.set_paused(False)
         self.manual(w, FakeDetector(), sess)
-        self.scan(w, sess, writes=(40, 50), force=True)
+        self.scan(w, sess, writes=writes, force=True)
         self.assertEqual(self.batches[2:], [(1, self.STOPPED + self.AGAIN)])  # it counts as scanned already
         self.game_ends()
         elsewhere = self.root / "elsewhere"
         (self.root / "video" / SID).rename(elsewhere)
-        self.scan(w, parse_session(elsewhere, SID2), writes=(40, 50))
+        self.scan(w, parse_session(elsewhere, SID2), writes=writes)
         self.assertEqual(self.batches[3:], [(1, self.STOPPED + self.AGAIN)])  # not in the watched folder
 
     def test_scan_that_was_stopped_before_is_finished_later(self) -> None:
         w = self.worker()
         sess = self.record()
         self.manual(w, FakeDetector(hook=lambda sec: sec == 5 and w.cancel_current_scan()), sess)
-        self.scan(w, sess, writes=(40, 50))
+        self.scan(w, sess, writes=range(40, 180))
         self.assertEqual(self.batches[1:], [(1, self.STOPPED + self.LATER)])
         self.game_ends()
         self.auto(w, FakeDetector())
@@ -839,7 +884,7 @@ class ScanNowInTheWindowTests(ScanCase):
         self.assertTrue(win.btn_scan_now.isVisible() and win.btn_scan_now.isEnabled())
 
         QTest.mouseClick(win.btn_scan_now, LEFT)
-        self.wait_for(lambda: "No new recordings to scan." in result.toolTip())
+        self.wait_for(lambda: f"No new recordings in {self.root}." in result.toolTip())
         self.assertTrue(win.btn_scan_now.isEnabled())
         win.worker.update_config(replace(win.cfg, recordings_dir=str(self.root / "gone")))
         QTest.mouseClick(win.btn_scan_now, LEFT)
