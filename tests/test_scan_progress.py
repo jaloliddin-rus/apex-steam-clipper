@@ -24,6 +24,7 @@ from apex_clipper.detector import ClipWindow, Event
 from apex_clipper.steam import (
     SessionDeletedError,
     SteamSession,
+    discover_sessions,
     export_clip,
     grab_region,
     iter_cropped_frames,
@@ -48,7 +49,7 @@ def setUpModule() -> None:
             "-f", "lavfi", "-i", "color=black:s=128x72:r=2:d=180,geq=lum='56+floor(T)':cb=128:cr=128",
             "-f", "lavfi", "-i", "anoisesrc=r=48000:d=180:a=0.5",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "4", "-threads", "1", "-bf", "0",
-            "-g", "6", "-keyint_min", "6", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-g", "6", "-keyint_min", "6", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-aac_coder", "fast", "-b:a", "128k",
             "-f", "dash", "-seg_duration", "3", "-use_template", "1", "-use_timeline", "0",
             "-init_seg_name", "init-stream$RepresentationID$.m4s",
             "-media_seg_name", "chunk-stream$RepresentationID$-$Number%05d$.m4s", "session.mpd",
@@ -94,6 +95,8 @@ class FakeDetector:
 
 
 class ScanTestCase(unittest.TestCase):
+    LAST = 60  # chunks in a finished recording
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -116,8 +119,9 @@ class ScanTestCase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def record(self, first: int = 1, last: int = 60, sid: str = SID, *, age: float = 3600.0) -> SteamSession:
+    def record(self, first: int = 1, last: int = 0, sid: str = SID, *, age: float = 3600.0) -> SteamSession:
         """Let "Steam" write these chunks, the last of them age seconds ago."""
+        last = last or self.LAST
         folder = self.root / "video" / sid
         folder.mkdir(parents=True, exist_ok=True)
         names = ["session.mpd", "init-stream0.m4s", "init-stream1.m4s"]
@@ -193,7 +197,7 @@ class SaveAsItGoesTests(ScanTestCase):
         det = FakeDetector(*self.BANNERS)
         det.hook = lambda second: second == 70 and w.cancel_current_scan()
         self.manual(w, det, parse_session(self.root / "video" / SID))
-        self.assertIn("cancelled", self.batches[0][1])
+        self.assertEqual(self.batches, [(1, "Scan cancelled (1 clip(s) saved before stop).")])
         self.assertEqual(self.clips(), {"00m06s_knock": 9})
         # The knock at 57 s is in chunk 20, so the fight that was still open starts again one chunk before it.
         self.assertEqual(self.entry(), (18, [(12.0, "knock")], 1))
@@ -218,6 +222,7 @@ class SaveAsItGoesTests(ScanTestCase):
         self.manual(self.worker(), FakeDetector(*banners), sess)
         self.assertEqual(self.clips(), {"00m15s_knock": 9})
         self.assertEqual(self.entry()[0], 18)
+        self.assertIn("The last fight may still be going on", self.batches[0][1])
         self.record(21, 40)
         self.auto(self.worker(), FakeDetector(*banners))
         self.assertEqual(self.clips(), {"00m15s_knock": 9, "00m51s_knock_elim": 15})
@@ -330,33 +335,30 @@ class DeletedFootageTests(ScanTestCase):
         count, msg = self.batches[0]
         self.assertEqual(count, 1)
         self.assertIn("1 highlight(s) could not be saved", msg)
-        self.assertIn("Skipped 2 recording(s) that Steam had already deleted", msg)
+        self.assertIn("Steam deleted 2 recording(s) before the scan was finished", msg)
         self.assertIsNone(SessionCache(self.out).get(SID2))
         self.assertIsNone(SessionCache(self.out).get(third.session_id))
         self.assertEqual(self.errors, [])
 
         self.manual(w, det, second)
         self.assertNotIn("0 highlights", self.batches[1][1])
-        self.assertIn("already deleted", self.batches[1][1])
-
-    def test_recording_deleted_during_the_scan_is_an_error_of_its_own(self) -> None:
-        sess = self.record()
-        det = FakeDetector((9, "knock"), hook=lambda sec: sec == 40 and shutil.rmtree(sess.folder))
-        done: list[int] = []
-        with self.assertRaises(SessionDeletedError):
-            self.scan(sess, det, on_checkpoint=lambda through, _res: done.append(through))
-        self.assertEqual(done, [10])
-        self.assertEqual(self.clips(), {"00m03s_knock": 9})
+        self.assertIn("Steam deleted 1 recording(s)", self.batches[1][1])
 
     def test_recording_deleted_during_the_auto_scan_is_a_warning_and_not_a_failure(self) -> None:
         sess = self.record()
         w = self.worker()
         self.auto(w, FakeDetector((9, "knock"), hook=lambda sec: sec == 40 and shutil.rmtree(sess.folder)))
         self.auto(w, FakeDetector())
-        self.assertEqual(self.batches[0][0], 1)
-        self.assertIn("Skipped 1 recording(s) that Steam had already deleted", self.batches[0][1])
+        self.assertEqual(self.clips(), {"00m03s_knock": 9})
+        self.assertEqual(self.entry()[0], 10)
+        note = "Steam deleted 1 recording(s) before the scan was finished."
+        self.assertEqual(self.batches, [(1, f"Auto-scan saved 1 new clip(s). {note}")])
         self.assertEqual((self.errors, self.states[-1][0]), ([], "watching"))
         self.assertEqual([kind for kind, _ in self.warnings], ["lost_footage"])
+
+        sess = self.record(sid=SID2)
+        self.manual(w, FakeDetector((9, "knock"), hook=lambda sec: sec == 40 and shutil.rmtree(sess.folder)), sess)
+        self.assertEqual(self.batches[1:], [(1, f"Scan complete — saved 1 clip(s). {note}")])
 
 
 class ClipFileTests(ScanTestCase):
@@ -426,6 +428,8 @@ class ClipFileTests(ScanTestCase):
 
 
 class FailureTests(ScanTestCase):
+    LAST = 20
+
     @contextlib.contextmanager
     def failing_export(self, exc: Exception, sid: str = SID):
         real = cli.export_clip
@@ -438,13 +442,18 @@ class FailureTests(ScanTestCase):
         with patch.object(cli, "export_clip", side_effect=export):
             yield
 
+    @staticmethod
+    def try_again_now(w: WatcherWorker) -> None:
+        for sid, (num, tries, _) in list(w._failed_auto_chunks.items()):
+            w._failed_auto_chunks[sid] = (num, tries, 0.0)
+
     def test_manual_scan_goes_on_after_a_failed_session(self) -> None:
         sessions = self.record(), self.record(sid=SID2)
         w = self.worker()
         with self.failing_export(PermissionError(errno.EACCES, "Access is denied", "x.part")):
             self.manual(w, FakeDetector((20, "knock")), *sessions)
         self.assertIsNone(SessionCache(self.out).get(SID))
-        self.assertEqual(self.entry(SID2)[0], 60)
+        self.assertEqual(self.entry(SID2)[0], 20)
         self.assertIn("1 of 2 session(s) failed", self.batches[0][1])
         text = "Could not save clips from 1 recording: a file is in use or Windows blocked access to it."
         self.assertEqual(self.errors, [text])
@@ -463,8 +472,7 @@ class FailureTests(ScanTestCase):
             self.assertEqual(self.errors, [text])
             self.assertEqual(self.states[-1], ("error", text))
             self.auto(w, FakeDetector((20, "knock")))  # too early for another try
-            for sid, (num, tries, _) in list(w._failed_auto_chunks.items()):
-                w._failed_auto_chunks[sid] = (num, tries, 0.0)
+            self.try_again_now(w)
             self.auto(w, FakeDetector((20, "knock")))
         self.assertEqual(len(self.batches), 2)
         self.assertEqual(self.errors, [text])
@@ -473,18 +481,69 @@ class FailureTests(ScanTestCase):
         self.auto(w, FakeDetector((20, "knock")))
         self.assertEqual(self.states[-1][0], "watching")
 
-    def test_failed_recording_that_is_gone_does_not_cause_a_new_listing_on_every_poll(self) -> None:
+    def test_failed_recording_is_tried_until_it_works_and_never_forgotten(self) -> None:
+        self.record()
+        w = self.worker()
+        clock = [0.0]
+        tries = []
+        with patch.object(time, "monotonic", lambda: clock[0]):
+            with self.failing_export(OSError(errno.ENOSPC, "No space left on device")):
+                for minute in range(100):
+                    clock[0] = 60.0 * minute
+                    before = len(self.batches)
+                    self.auto(w, FakeDetector((20, "knock")))
+                    if len(self.batches) > before:
+                        tries.append(minute)
+            self.assertEqual(tries, [0, 1, 6, 36, 66, 96])
+            text = "Could not save clips from 1 recording: the disk is full."
+            self.assertEqual(self.errors, [text])
+            self.record(sid=SID2)
+            self.auto(w, FakeDetector((20, "knock")))  # another recording works, but the first one is still not saved
+            self.assertEqual((self.entry(SID2)[0], self.states[-1]), (20, ("error", text)))
+            clock[0] += 1800.0
+            self.auto(w, FakeDetector((20, "knock")))
+        self.assertEqual((self.entry()[0], self.states[-1][0]), (20, "watching"))
+
+    def test_failed_recording_that_is_gone_or_stopped_does_not_cause_a_new_listing_on_every_poll(self) -> None:
+        w = self.worker()
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                sess = self.record(sid=SID if stopped else SID2)
+                with self.failing_export(OSError(errno.ENOSPC, "No space left on device"), sess.session_id):
+                    self.auto(w, FakeDetector((20, "knock")))
+                self.try_again_now(w)
+                if stopped:
+                    self.auto(w, FakeDetector((20, "knock"), hook=lambda sec: sec == 25 and w.cancel_current_scan()))
+                else:
+                    shutil.rmtree(sess.folder)
+                with patch("apex_clipper.worker.discover_sessions", wraps=discover_sessions) as listing:
+                    for _ in range(3):
+                        self.auto(w, FakeDetector((20, "knock")))
+                self.assertEqual(listing.call_count, 1)
+        self.assertEqual(self.clips(), {})
+
+    def test_clips_folder_without_write_permission_fails_at_once(self) -> None:
         sess = self.record()
         w = self.worker()
-        with self.failing_export(OSError(errno.ENOSPC, "No space left on device")):
-            self.auto(w, FakeDetector((20, "knock")))
-        ((num, tries, _),) = w._failed_auto_chunks.values()
-        w._failed_auto_chunks[SID] = (num, tries, 0.0)
-        shutil.rmtree(sess.folder)
-        with patch("apex_clipper.worker.discover_sessions", return_value=[]) as listing:
-            for _ in range(3):
-                self.auto(w, FakeDetector())
-        self.assertEqual(listing.call_count, 1)
+        self.manual(w, FakeDetector((20, "knock")), sess)
+        everyone = "*S-1-1-0"
+        subprocess.run(["icacls", self.out, "/deny", f"{everyone}:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["icacls", self.out, "/remove:d", everyone], check=True, capture_output=True)
+        with patch.object(tempfile, "TMP_MAX", 5):  # it is 2,147,483,647: tempfile would try for hours
+            self.manual(w, FakeDetector((20, "knock")), sess, force=True)  # cannot save the clip
+            self.manual(w, FakeDetector(), self.record(sid=SID2))  # cannot save the scan history
+        text = "Could not save clips from 1 recording: a file is in use or Windows blocked access to it."
+        self.assertEqual(self.errors, [text, text])
+
+    def test_causes_are_named_in_plain_words(self) -> None:
+        for exc, cause in (
+            (FileNotFoundError(errno.ENOENT, "The system cannot find the path specified", "E:\\clips"), "the clips folder was not found"),
+            (FileNotFoundError("C:\\app\\rec.onnx does not exists."), "C:\\app\\rec.onnx does not exists"),
+            (RuntimeError("FFmpeg decode failed (rc=1, hwaccel=[]): [in#0 @ 0001]"), "the video could not be read or copied (details are in the log)"),
+        ):
+            with patch("apex_clipper.detector.ApexDetector", side_effect=exc):  # the scan cannot even start
+                self.worker()._scan_explicit_sessions(self.cfg, [self.record(), self.record(sid=SID2)], force_rescan=False)
+            self.assertEqual(self.batches, [(0, f"Scan finished, but 2 of 2 session(s) failed: {cause}. Saved 0 clip(s).")])
 
     def test_changed_settings_or_a_restart_of_auto_watch_clear_the_failure(self) -> None:
         self.record()
@@ -502,7 +561,9 @@ class FailureTests(ScanTestCase):
         w = self.worker()
 
         def game_starts(sec: int) -> None:
-            if sec == 40:
+            if sec == 29:
+                self.delete(1, 3)
+            elif sec == 40:
                 (self.root / "video" / "bg_42_20260105_010000").mkdir()
 
         clock = [0.0]
@@ -513,20 +574,24 @@ class FailureTests(ScanTestCase):
 
         with patch.object(cli.time, "monotonic", side_effect=monotonic):
             with self.assertLogs("apex_clipper", "INFO") as logs:
-                self.auto(w, FakeDetector((10, "knock"), (100, "knock"), hook=game_starts))
-        self.assertEqual([n for n, _ in self.batches], [1])
+                self.auto(w, FakeDetector((3, "knock"), (15, "knock"), (50, "knock"), hook=game_starts))
+        self.assertEqual(self.batches, [(
+            1, "Auto-scan saved 1 clip(s) before a new recording started. The rest will be scanned later. "
+               "1 highlight(s) could not be saved because Steam had already deleted them.",
+        )])
         self.assertEqual(self.states[-1][0], "game_active")
         self.assertEqual(self.entry()[0], 10)
         self.assertTrue(any("Scan interrupted (game_active)" in line and "chunk 10" in line for line in logs.output))
+        self.assertTrue(any("Lost apex_20260101_010000_00m00s_knock.mp4" in line for line in logs.output))
 
     def test_command_line_goes_on_after_a_failed_session(self) -> None:
         self.record()
         self.record(sid=SID2)
-        real_sleep: list[float] = []
+        sleeps: list[float] = []
 
         def stop_after_two_polls(sec: float) -> None:
-            real_sleep.append(sec)
-            if len(real_sleep) == 2:
+            sleeps.append(sec)
+            if len(sleeps) == 2:
                 raise KeyboardInterrupt
 
         det = FakeDetector((20, "knock"))
@@ -538,11 +603,10 @@ class FailureTests(ScanTestCase):
             with self.failing_export(OSError("broken")):
                 self.assertEqual(cli.main(["watch"]), 0)
                 self.assertEqual(self.printed.getvalue().count(f"[{SID}] failed: broken. Next try in 1 min."), 1)
-                self.assertEqual(self.entry(SID2)[0], 60)
+                self.assertEqual(self.entry(SID2)[0], 20)
                 self.assertEqual(cli.main(["scan"]), 1)
             self.assertEqual(cli.main(["scan"]), 0)
-        self.assertEqual(self.entry()[0], 60)
-
+        self.assertEqual(self.entry()[0], 20)
 
     def test_dry_run_saves_and_records_nothing(self) -> None:
         self.record()
@@ -554,11 +618,13 @@ class FailureTests(ScanTestCase):
                 self.assertEqual(cli.main(["scan", "--dry-run"]), 0)
                 self.assertEqual(self.printed.getvalue().count("[dry-run]"), 1)
                 self.assertEqual(self.clips(), expected)
-                self.assertEqual(SessionCache(self.out).last_chunk(SID), 60 if expected else -1)
+                self.assertEqual(SessionCache(self.out).last_chunk(SID), 20 if expected else -1)
                 self.assertEqual(cli.main(["scan"]), 0)
 
 
 class WarningTests(ScanTestCase):
+    LAST = 20
+
     def test_deleted_start_is_reported_once_with_lengths(self) -> None:
         sess = self.record(31, 60)
         w = self.worker()
@@ -574,7 +640,7 @@ class WarningTests(ScanTestCase):
     def test_small_or_already_scanned_gaps_are_not_reported(self) -> None:
         w = self.worker()
         self.manual(w, FakeDetector(), self.record(1, 40))
-        self.record()
+        self.record(last=60)
         self.delete(1, 45)  # 5 chunks were never scanned: 15 s
         self.manual(w, FakeDetector(), parse_session(self.root / "video" / SID))
         self.assertEqual(self.entry()[0], 60)
@@ -583,10 +649,10 @@ class WarningTests(ScanTestCase):
     def test_whole_recording_deleted_before_its_scan(self) -> None:
         w = self.worker()
         for sid in (SID, SID2, "bg_1172470_20260103_010000", "bg_1172470_20260104_010000"):
-            sess = self.record(sid=sid)
+            sess = self.record(last=30, sid=sid)
         cache = SessionCache(self.out)
         cache.record(parse_session(self.root / "video" / SID), speed_mode="accurate", windows=[], clip_paths=[])
-        cache.record(sess, speed_mode="accurate", windows=[], clip_paths=[], through_chunk_num=20)
+        cache.record(sess, speed_mode="accurate", windows=[], clip_paths=[], through_chunk_num=10)
         w.forget_sessions([SID2])
         game = self.root / "video" / "bg_42_20260105_010000"
         game.mkdir()  # another game is recording all the time
@@ -601,9 +667,9 @@ class WarningTests(ScanTestCase):
         w._scan_pending_background(self.cfg)
         w._scan_pending_background(self.cfg)
         self.assertEqual(sorted(self.warnings), [
-            ("lost_footage", "Steam deleted a recording before all of it could be scanned. "
+            ("lost_footage", "Steam deleted a whole recording (2 min) before it could be scanned. "
                              "Set a longer recording length in Settings to prevent this."),
-            ("lost_footage", "Steam deleted a whole recording before it could be scanned. "
+            ("lost_footage", "Steam deleted the last 1 min of a recording before it could be scanned. "
                              "Set a longer recording length in Settings to prevent this."),
         ])
 
@@ -623,7 +689,8 @@ class WarningTests(ScanTestCase):
             w._next_sound_check = 0.0
             w._scan_pending_background(self.cfg)
         self.assertEqual([kind for kind, _ in self.warnings], ["no_sound"])
-        self.assertIn("without sound", self.warnings[0][1])
+        self.assertIn("Steam had recorded no sound for 2 minutes", self.warnings[0][1])
+        self.assertLess(len(self.warnings[0][1]), 256)  # Windows cuts a longer notification
         with patch.object(SteamSession, "no_sound", new_callable=PropertyMock, return_value=True):
             self.manual(w, FakeDetector((20, "knock")), sess)
             self.assertEqual(len(self.warnings), 1)
@@ -632,6 +699,8 @@ class WarningTests(ScanTestCase):
             self.assertEqual(self.warnings, [])  # no clips, nothing to warn about
             self.manual(w, FakeDetector((20, "knock")), sess, force=True)
         self.assertEqual([kind for kind, _ in self.warnings], ["no_sound"])
+        self.assertIn("the new clips may be silent", self.warnings[0][1])
+        self.assertLess(len(self.warnings[0][1]), 256)
 
 
 if __name__ == "__main__":

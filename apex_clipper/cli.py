@@ -260,6 +260,7 @@ def scan_session(
             if not session.video_chunks[session.chunk_index_for_time(win.events[-1].time_sec)][1].exists():
                 lost += 1
                 print(f"  lost {out_path.name}: Steam already deleted this part of the recording | {ev_desc}", flush=True)
+                logger.info("Lost %s: Steam already deleted this part of the recording", out_path.name)
                 if on_clip_lost is not None:
                     on_clip_lost(win)
                 continue
