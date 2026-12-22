@@ -13,6 +13,8 @@ a = Analysis(
         ("apex_clipper/assets/icon.png", "apex_clipper/assets"),
         ("apex_clipper/assets/icon.ico", "apex_clipper/assets"),
         ("apex_clipper/assets/check_white.png", "apex_clipper/assets"),
+        ("apex_clipper/assets/combo_arrow_dark.png", "apex_clipper/assets"),
+        ("apex_clipper/assets/combo_arrow_light.png", "apex_clipper/assets"),
         ("apex_clipper/assets/templates", "apex_clipper/assets/templates"),
     ],
     hiddenimports=ro_hidden + ff_hidden,
