@@ -508,6 +508,18 @@ class SteamSettingsTests(SettingsPageCase):
         win._poll_steam_live_status()
         self.assertEqual(win.sp_steam_minutes.value(), 480)
 
+    def test_page_is_read_again_if_the_file_changed_before_the_change_was_taken_back(self) -> None:
+        file = self.add_account()
+        win = self.window()
+        take_back = change(win.sp_steam_minutes)
+        file.write_bytes(file.read_bytes().replace(b'"120min"', b'"480min"'))
+        win._poll_steam_live_status()
+        self.assertEqual(win.sp_steam_minutes.value(), 135)
+        take_back()
+        win._poll_steam_live_status()
+        self.assertEqual(win.sp_steam_minutes.value(), 480)
+        self.assertIn("480 min", win.lbl_steam_status.text())
+
     def test_apply_is_looked_at_again_when_steams_file_changes(self) -> None:
         file = self.add_account(SAMPLE_LOCALCONFIG_WITH_GR)
         apex_off = file.read_bytes()
@@ -539,6 +551,25 @@ class SteamSettingsTests(SettingsPageCase):
         self.assertTrue(box.isHidden())
         self.assertFalse(win.btn_steam_apply.isEnabled())
 
+    def test_apex_stays_switched_off_if_the_player_unticks_the_box(self) -> None:
+        file = self.add_account(SAMPLE_LOCALCONFIG_WITH_GR)
+        before = file.read_bytes()
+        win = self.window()
+        win.cb_steam_reenable_apex.click()
+        win.sp_steam_minutes.setValue(240)
+        win.btn_steam_apply.click()
+        self.assertEqual(file.read_bytes(), before.replace(b'"120min"', b'"240min"'))
+
+    def test_waiting_h265_belongs_to_one_account(self) -> None:
+        self.add_account()
+        self.add_account(with_stream(APEX_ON, "1", "0"), "10000002", active=False)
+        win = self.window()
+        win.cb_steam_hw_encode.click()  # H.265 waits until the GPU is ticked again
+        self.question.return_value = YES
+        win.cmb_steam_account.setCurrentIndex(1)
+        self.assertEqual(win.cmb_steam_codec.currentData(), "h264")
+        self.assertFalse(win.btn_steam_apply.isEnabled())
+
     def test_h265_comes_back_when_gpu_encoding_is_ticked_again(self) -> None:
         self.add_account()
         win = self.window()
@@ -560,10 +591,16 @@ class SteamSettingsTests(SettingsPageCase):
         win.sp_pre.stepUp()
         win.btn_save_settings.click()
         self.assertEqual(self.status(win), ("App settings saved.", False))  # the player changed nothing of Steam
+        self.assertFalse([label.text() for label in win.steam_card.findChildren(QLabel) if "that you changed" in label.text()])
         shown = win._steam_page()[0]
         win.btn_steam_apply.click()
         self.assertEqual(replace(sc.read_game_recording_settings(file), has_section=False), shown)
         self.assertFalse(win.btn_steam_apply.isEnabled())
+        self.assertIn("Recording Mode is Off, so your games are not recorded", win.lbl_steam_feedback.text())
+        win.cmb_steam_mode.setCurrentIndex(win.cmb_steam_mode.findData(sc.MODE_BACKGROUND))
+        win.btn_steam_apply.click()
+        self.assertIn("Saved to Steam config", win.lbl_steam_feedback.text())
+        self.assertNotIn("Off", win.lbl_steam_feedback.text())
 
     def test_recommend_button_says_whether_there_is_something_to_apply(self) -> None:
         self.add_account()
@@ -605,6 +642,81 @@ class SteamSettingsTests(SettingsPageCase):
         win.sp_pre.stepUp()
         win.btn_save_settings.click()
         self.assertEqual(self.status(win), ("App settings saved.", False))
+
+        for state, advice in (("file_busy", " Close Steam first, then click 'Apply to Steam Config'."), ("read_only", "")):
+            with self.subTest(state), patch.object(gui, "check_steam_write_ready", return_value=(False, state)):
+                win.sp_steam_minutes.stepUp()
+                win.sp_pre.stepUp()
+                win.btn_save_settings.click()
+                self.assertFalse(win.btn_steam_apply.isEnabled())
+                self.assertEqual(self.status(win), ("App settings saved. Your Steam changes are not applied yet." + advice, True))
+
+    def test_waiting_changes_are_thrown_away_only_after_a_question(self) -> None:
+        self.add_account()
+        self.add_account(number="10000002", active=False)
+        win = self.window()
+        account, minutes = win.cmb_steam_account, win.sp_steam_minutes
+        minutes.setValue(300)
+        win.sp_pre.stepUp()
+        win.btn_save_settings.click()
+        reminder = self.status(win)
+        account.setCurrentIndex(1)  # answered with No
+        self.assertEqual(self.question.call_args.args[-1], NO)
+        self.assertEqual((account.currentIndex(), minutes.value(), self.status(win)), (0, 300, reminder))
+        self.question.return_value = YES
+        account.setCurrentIndex(1)
+        self.assertEqual((account.currentIndex(), minutes.value(), win.settings_status.text()), (1, 120, ""))
+        self.assertEqual(self.question.call_count, 2)
+
+        minutes.setValue(240)
+        self.question.return_value = NO
+        win.sound_dialog.btn_settings.click()  # shows the active account
+        self.app.processEvents()
+        self.assertEqual((self.question.call_count, account.currentIndex(), minutes.value()), (3, 1, 240))
+        minutes.setValue(120)
+        account.setCurrentIndex(0)  # nothing is lost now
+        self.assertEqual((self.question.call_count, account.currentIndex()), (3, 0))
+
+    def test_watched_folder_is_the_one_in_steams_file_also_if_the_page_shows_an_older_one(self) -> None:
+        old, new = self.root / "Old", self.root / "New"
+        for number, watched in enumerate((old, new), 10000001):
+            with self.subTest(watched=watched.name):
+                self.accounts.clear()
+                file = self.add_account(number=str(number), records_to=old)
+                win = self.window(recordings_dir=str(watched))
+                win.sp_steam_minutes.stepUp()
+                file.write_bytes(file.read_bytes().replace(b"\\\\Old", b"\\\\New"))  # changed in Steam
+                win._poll_steam_live_status()
+                win.btn_steam_apply.click()
+                self.assertEqual(sc.read_game_recording_settings(file).background_record_path, str(new))
+                self.assertEqual(win.cfg.recordings_dir, str(new))
+
+    def test_new_steam_folder_is_created_only_after_a_question(self) -> None:
+        file = self.add_account()
+        before = file.read_bytes()
+        win = self.window()
+        new = self.root / "not_there_yet"
+        win.ed_steam_rec_dir.setText(str(new))
+        win.btn_steam_apply.click()  # answered with No
+        self.assertEqual((file.read_bytes(), new.exists()), (before, False))
+        self.question.return_value = YES
+        win.btn_steam_apply.click()
+        self.assertTrue(new.is_dir())
+        self.assertEqual(sc.read_game_recording_settings(file).background_record_path, str(new))
+        self.assertEqual(win.cfg.recordings_dir, str(new))
+
+    def test_app_does_not_follow_steam_into_a_network_folder(self) -> None:
+        file = self.add_account(APEX_ON.replace("D:\\\\Recordings", "\\\\\\\\nas\\\\Recordings"))
+        self.assertEqual(sc.read_game_recording_settings(file).background_record_path, "\\\\nas\\Recordings")
+        self.enterContext(patch.object(gui, "discover_sessions_in_path", return_value=[]))  # never looks into the network
+        win = self.window()
+        win.sp_steam_minutes.stepUp()
+        win.btn_steam_apply.click()
+        self.assertEqual(sc.read_game_recording_settings(file).background_minutes, 135)
+        self.assertEqual((win.cfg.recordings_dir, win.ed_rec_dir.text()), (str(self.recordings), str(self.recordings)))
+        text, warn = self.status(win)
+        self.assertTrue(warn)
+        self.assertIn("network folder", text)
 
     def test_watched_folder_follows_only_the_active_account_and_nothing_else_is_saved(self) -> None:
         steam_folder = self.root / "SteamA"
@@ -824,7 +936,7 @@ class NamesAndTextsTests(SettingsPageCase):
 
         fields = [w for w in page.findChildren(QWidget) if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox, QCheckBox))
                   and not isinstance(w.parent(), QAbstractSpinBox)]
-        own_text = ("Record Apex again", "Also update Apex Clipper")  # these two have no "?"
+        own_text = ("Record Apex again", "After Apply, Apex Clipper watches")  # these two have no "?"
         names = [heard(w) for w in fields if not heard(w).startswith(own_text)]
         settings = {(heard(w).split(": ")[0], heard(w, QAccessible.Text.Description)) for w in fields if heard(w) in names}
         self.assertEqual(settings, {(title, tip) for title, tip, _ in gui.SETTING_INFO.values()})

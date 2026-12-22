@@ -1913,6 +1913,7 @@ class MainWindow(QMainWindow):
         self._steam_form_dirty: bool = False  # the player changed something that is not applied
         self._steam_file: SteamGameRecordingSettings | None = None  # Steam's file when it was read for the page
         self._steam_page_loaded: tuple[SteamGameRecordingSettings, bool] | None = None  # what the page showed then
+        self._steam_page_account = ""  # the page shows the settings of this account
         self._h265_waits_for_gpu = False  # it was chosen before the player switched GPU encoding off
         self._steam_banner_dismissed: bool = False
         self._warnings: list[tuple[str, str]] = []  # (kind, message), newest last
@@ -2831,7 +2832,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.steam_advanced_box)
 
         # Keep folder-sync option visible outside the Advanced drawer so Apply never silently changes watched folder
-        self.cb_sync_clipper_dir = QCheckBox("Also update Apex Clipper's Steam Recordings Folder if Steam's folder changed")
+        self.cb_sync_clipper_dir = QCheckBox("After Apply, Apex Clipper watches the folder that Steam records into")
         self.cb_sync_clipper_dir.setChecked(True)
         lay.addWidget(self.cb_sync_clipper_dir)
 
@@ -2871,7 +2872,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(act_row)
 
         caveat = QLabel(
-            "Safety: Only the values that you changed are written to localconfig.vdf, only while Steam is completely closed, and after a "
+            "Safety: Only changed values are written to localconfig.vdf, only while Steam is completely closed, and after a "
             "backup of the recording settings. They take effect on next Steam launch. Changing the folder applies to new recordings "
             "(existing files are not moved)."
         )
@@ -4435,8 +4436,11 @@ class MainWindow(QMainWindow):
         self.refresh_steam_recording_status(reload_fields=not self._steam_form_dirty)
         if self._steam_form_dirty and self._steam_needs_apply():
             warn = True
-            how = "Close Steam first, then click" if self._last_steam_gate_state in ("steam_running", "file_busy") else "Click"
-            status_msg += f" Your Steam changes are not applied yet. {how} 'Apply to Steam Config'."
+            status_msg += " Your Steam changes are not applied yet."
+            if self._last_steam_gate_state in ("steam_running", "file_busy"):
+                status_msg += " Close Steam first, then click 'Apply to Steam Config'."
+            elif self._last_steam_gate_state == "ready":
+                status_msg += " Click 'Apply to Steam Config'."
         self._show_settings_status(status_msg, warn=warn)
         return True
 
@@ -4508,6 +4512,8 @@ class MainWindow(QMainWindow):
 
     def _on_steam_field_edited(self, *_args) -> None:
         self._steam_form_dirty = self._steam_page() != self._steam_page_loaded
+        if not self._steam_form_dirty:
+            self._last_steam_file_sig = None  # read the file again soon: Steam may have changed it meanwhile
         self.lbl_steam_feedback.clear()
         self.settings_status.clear()
         self._update_steam_apply_btn()
@@ -4567,7 +4573,21 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_steam_account_changed(self, _index: int) -> None:
+        if self._steam_form_dirty and self._steam_needs_apply():
+            reply = QMessageBox.question(
+                self,
+                "Steam Account",
+                "Your Steam changes are not applied yet.\n\nThrow them away and show the other account?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.cmb_steam_account.blockSignals(True)
+                self.cmb_steam_account.setCurrentIndex(self.cmb_steam_account.findData(self._steam_page_account))
+                self.cmb_steam_account.blockSignals(False)
+                return
         self._steam_form_dirty = False
+        self.settings_status.clear()
         self.lbl_steam_feedback.clear()
         self._load_selected_steam_account()
         self._update_steam_gate_ui()
@@ -4915,6 +4935,7 @@ class MainWindow(QMainWindow):
             self.btn_steam_apply.setEnabled(False)
             return
         self._steam_file = gr
+        self._steam_page_account = acc.account_id
         self._steam_account_readable = True
         self._set_steam_controls_enabled(True)
 
@@ -5074,20 +5095,27 @@ class MainWindow(QMainWindow):
         self._steam_form_dirty = False
         self._steam_banner_dismissed = False
         self.settings_status.clear()
+        self.refresh_steam_recording_status(reload_fields=True)
 
-        if acc.is_active and self.cb_sync_clipper_dir.isChecked():
-            eff_dir = str(new_settings.effective_recordings_dir(acc))
-            if eff_dir.rstrip("\\/").lower() != self.cfg.recordings_dir.strip().rstrip("\\/").lower():
+        if acc.is_active and self.cb_sync_clipper_dir.isChecked() and self._steam_file is not None:
+            # From the file, not from the page: the folder may have been changed in Steam meanwhile
+            eff_dir = str(self._steam_file.effective_recordings_dir(acc))
+            if is_unc_or_device_path(eff_dir):
+                self._show_settings_status(
+                    "Steam records into a network folder. Apex Clipper cannot watch that, so its own folder was not changed.",
+                    warn=True,
+                )
+            elif eff_dir.rstrip("\\/").lower() != self.cfg.recordings_dir.strip().rstrip("\\/").lower():
                 self._use_config(replace(self.cfg, recordings_dir=eff_dir))
                 self.ed_rec_dir.setText(eff_dir)
                 self._mark_saved(recordings_dir=eff_dir)
                 self._show_settings_status("Apex Clipper folder synced with Steam.")
 
-        self.refresh_steam_recording_status(reload_fields=True)
         color = "#15803d" if self.cfg.theme == "light" else "#22c55e"
         self.lbl_steam_feedback.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;")
         self.lbl_steam_feedback.setText(
             f"Saved to Steam config (backup: {backup_path.name}). Launch Steam for changes to take effect."
+            + (" Recording Mode is Off, so your games are not recorded." if self.cmb_steam_mode.currentData() == MODE_OFF else "")
         )
 
     def _on_status_changed(self, state_key: str, message: str) -> None:
