@@ -314,8 +314,8 @@ class SoundWatcher(QObject):
         if recording:
             # Steam opened the output when the game started, up to 45 seconds ago. What was wrong then stays wrong.
             if started or asked or silence or self._state == "unknown":  # until one look worked
-                # A repair just before came too late if a game was already open. Without Steam's note about that, only
-                # the silence tells.
+                # A repair just before came too late if a game was already open. If Steam did not note that, the silence
+                # tells it, 2 to 3 minutes after the start.
                 since_repair = now - self._repair_tried_at
                 too_late = since_repair < 60.0 and self._game_was_open or since_repair < 300.0 and silence
                 wrong = self._state == "bad_now" or too_late or self._clock_is_wrong()
