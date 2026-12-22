@@ -33,6 +33,7 @@ from apex_clipper.steam import (
     iter_cropped_frames,
     latest_any_recording_mtime,
     parse_session,
+    probe_mp4_duration_fast,
 )
 
 logger = logging.getLogger("apex_clipper")
@@ -92,9 +93,11 @@ def _is_spectated(session: SteamSession, t_sec: float) -> bool:
     return strip is not None and is_spectating(strip)
 
 
-def _same_events(one: list[tuple[float, str]], other: list[tuple[float, str]]) -> bool:
-    """Does something happen at the same seconds in two clips? Then one can be written over the other."""
-    return len(one) == len(other) and all(abs(a - b) <= 0.5 for (a, _), (b, _) in zip(sorted(one), sorted(other)))
+def _shows_the_same(older: Path, known: list[tuple[float, str]], marks: list[tuple[float, str]], length: float) -> bool:
+    """Can a new clip be written over this older one, which begins at the same second? known: what happens in the older one."""
+    if not known:  # nobody can tell, but if it is as long too, it is the same piece of video
+        return abs(probe_mp4_duration_fast(older) - length) < 1.0
+    return len(known) == len(marks) and all(abs(a - b) <= 0.5 for (a, _), (b, _) in zip(sorted(known), sorted(marks)))
 
 
 def scan_session(
@@ -278,7 +281,9 @@ def scan_session(
             if older_marks is not None and not too_late:
                 # The same number of knocks does not mean the same knocks. A clip that shows other ones is not overwritten.
                 marks = replace(win, start_sec=session.chunk_start_sec(first)).marks
-                out_path = next(p for p in clip_names(out_path) if not p.exists() or _same_events(older_marks(p), marks))
+                last = session.chunk_index_for_time(win.end_sec, ceil_end=True)
+                length = session.chunk_start_sec(last + 1) - session.chunk_start_sec(first)
+                out_path = next(p for p in clip_names(out_path) if not p.exists() or _shows_the_same(p, older_marks(p), marks, length))
             # An older file with this name is kept if Steam has deleted the first seconds since then.
             existed = out_path.exists()
             there = next((i for i in range(first, total_chunks) if existed or session.video_chunks[i][1].exists()), first)

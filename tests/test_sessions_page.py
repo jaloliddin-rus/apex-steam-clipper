@@ -379,7 +379,7 @@ class OlderCopiesTests(ScanCase):
             with self.subTest(name=name, seconds=seconds, events=events):
                 old = self.older(name, seconds, events=events)
                 w = self.worker()
-                older = w._older_clips(SessionCache(self.out), sess, 0)
+                older = w._older_clips(SessionCache(self.out), sess, 0, "accurate")
                 moved = w._replace_older_clips(older, [], sess, window, new)
                 self.assertEqual((moved, old.exists()), ([old] if goes else [], not goes))
                 self.assertEqual(old in older, not goes)
@@ -435,9 +435,18 @@ class OlderCopiesTests(ScanCase):
         self.assertEqual(scan(12, 20, 28, 36), {"00m06s_4knocks": 33})
         self.assertEqual(self.batches, [(1, "1 clip saved. 3 older copies went to the Recycle Bin.")])
 
-    def test_clip_with_the_same_name_goes_to_the_recycle_bin_if_nobody_knows_what_is_in_it(self) -> None:
-        for seconds, clips in ((9.0, {"00m15s_knock_new": 9}), (12.0, {"00m15s_knock": 12, "00m15s_knock_new": 9})):
-            with self.subTest(seconds=seconds):  # the longer one may show something that the new one does not
+    def test_other_scan_speed_leaves_no_second_copy(self) -> None:
+        """Turbo sees each event up to 3 seconds later, so one can be where Accurate saw the next one."""
+        accurate, turbo = ("accurate", (12, 16, 20)), ("turbo", (12, 18, 21))
+        for number, (mode, seconds) in enumerate((accurate, turbo, turbo, accurate)):
+            with self.subTest(number=number):
+                self.cfg.speed_mode = mode
+                self.manual(self.worker(), FakeDetector(*zip(seconds, ("knock", "elimination", "squad_wipe"))), self.record(), force=True)
+                self.assertEqual(len(self.clips()), 1)
+
+    def test_clip_with_the_same_name_stays_only_if_it_is_longer_and_nobody_knows_what_is_in_it(self) -> None:
+        for seconds, clips in ((9.0, {"00m15s_knock": 9}), (12.0, {"00m15s_knock": 12, "00m15s_knock_new": 9})):
+            with self.subTest(seconds=seconds):  # as long means the same piece of video, for example after a failed scan
                 shutil.rmtree(self.folder, ignore_errors=True)
                 self.older("00m15s_knock", seconds)
                 self.manual(self.worker(), FakeDetector((21, "knock")), self.record(), force=True)
@@ -524,7 +533,7 @@ class OlderCopiesTests(ScanCase):
         sess = self.record()
         first = self.older("00m15s_knock")
         w = self.worker()
-        older = w._older_clips(SessionCache(self.out), sess, 0)
+        older = w._older_clips(SessionCache(self.out), sess, 0, "accurate")
         self.assertIn(first, older)
         window = ClipWindow(15.0, 24.0, [])
         self.assertEqual(w._replace_older_clips(older, [], sess, window, first), [])  # this scan has written it again

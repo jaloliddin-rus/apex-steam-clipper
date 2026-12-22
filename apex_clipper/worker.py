@@ -34,8 +34,9 @@ _NO_FOLDER = "Recordings folder not found. Steam makes it when it records, or ch
 _OWN_NAME_RE = re.compile(r"apex_[\w-]+?_\d+m\d\ds(?:_\d*(?:wipe|knock|elim|assist)s?)+(?:_new\d*)?\.mp4")
 # The times in these two count from the start of the recording, as in the names.
 # The clips that were there before a scan: file -> (recording, earliest and latest time of each event in the clip,
-# False if the app does not know when something happens in it: then it is one event that takes the whole clip).
-_OlderClips = dict[Path, tuple[str, list[tuple[float, float]], bool]]
+# False if the app does not know when something happens in it: then it is one event that takes the whole clip,
+# True if that scan is known to have had the other speed).
+_OlderClips = dict[Path, tuple[str, list[tuple[float, float]], bool, bool]]
 # A clip that this scan has saved: (file, from when to when it shows everything, times of the events that were recognized)
 _NewClip = tuple[Path, float, float, list[float]]
 
@@ -109,7 +110,9 @@ def _own_clip(path: Path) -> tuple[ClipInfo, float] | None:
     return (info, length) if length > 0 else None
 
 
-def _is_all_there(events: list[tuple[float, float]], known: bool, new_clips: list[_NewClip]) -> bool:
+def _is_all_there(
+    events: list[tuple[float, float]], known: bool, new_clips: list[_NewClip], other_speed: bool = False
+) -> bool:
     """Is everything that happens in an older clip in the new ones, and has the scan recognized it again?
 
     What a new clip shows without knowing it would be lost with the next repeated scan. So each event needs one of its own
@@ -120,8 +123,9 @@ def _is_all_there(events: list[tuple[float, float]], known: bool, new_clips: lis
         return all(any(start <= early and late <= end for _, start, end, _ in there) for early, late in events)
     left = sorted((sec, start, end) for _, start, end, found in there for sec in found)
     missing = sorted(events)
-    # First what is at the same second. Then what is close: Turbo looks only every 3 seconds, so it sees an event later.
-    for reach in (0.5, 4.0):
+    # First what is at the same second, then what is close. But Turbo looks only every 3 seconds and sees an event later,
+    # so if just one of the two scans was a Turbo scan, the same second does not mean the same event.
+    for reach in (4.0,) if other_speed else (0.5, 4.0):
         for early, late in list(missing):
             same = next((e for e in left if early - reach <= e[0] <= late + reach and e[1] <= early and late <= e[2]), None)
             if same:
@@ -418,7 +422,7 @@ class WatcherWorker(QThread):
     ) -> list | None:
         """Scan one session. None means interrupted; the fights finished before that stay saved and recorded."""
         status_txt = f"Scanning {label}"
-        older = self._older_clips(cache, sess, 0 if force else cache.resume_index(sess))
+        older = self._older_clips(cache, sess, 0 if force else cache.resume_index(sess), cfg.speed_mode)
         new_clips: list[_NewClip] = []
 
         def on_prog(cur: float, tot: float, _hits: int) -> None:
@@ -482,11 +486,13 @@ class WatcherWorker(QThread):
                 self._failed_auto_chunks.pop(sess.session_id, None)
         return res
 
-    def _older_clips(self, cache: SessionCache, sess: SteamSession, first_idx: int) -> _OlderClips:
+    def _older_clips(self, cache: SessionCache, sess: SteamSession, first_idx: int, speed_mode: str) -> _OlderClips:
         """The clips that are there before a scan. Only from the part that it scans (again)."""
         out, seg = cache.output_dir, sess.seg_duration
         begin = (sess.video_chunks[0][0] - 1) * seg
         from_sec = (sess.video_chunks[first_idx][0] - 1) * seg
+        last = cache.get(sess.session_id)
+        other_speed = last.clip_files if last and last.speed_mode != speed_mode else []
         older: _OlderClips = {}
         for folder in (out, out / session_output_folder_name(sess)):  # version 0.1.0 used no subfolders
             if is_reparse_point(folder):
@@ -500,12 +506,13 @@ class WatcherWorker(QThread):
                 early, late = (sec // seg * seg for sec in (info.start_sec - 0.5, info.start_sec))
                 if late < begin:
                     continue  # Steam has deleted its start, maybe before it was saved: then it begins later than its name says
-                marks = cache.clip_events.get(path.relative_to(out).as_posix(), ())
+                key = path.relative_to(out).as_posix()
+                marks = cache.clip_events.get(key, ())
                 events = [(early + sec, late + sec) for sec, _kind in marks]
                 if not events:  # not known: it can be anywhere but in the first 3 s, the shortest time before an event
                     events = [(early + 4.0, late + length - 1.0)]
                 if events[0][0] >= from_sec:
-                    older[path] = info.recording, events, bool(marks)
+                    older[path] = info.recording, events, bool(marks), key in other_speed
         return older
 
     def _replace_older_clips(
@@ -526,8 +533,8 @@ class WatcherWorker(QThread):
         # An event right at the edge would not really be in it.
         new_clips.append((new, begin + 1.0, begin + length - 1.0, [begin + sec for sec, _kind in win.marks]))
         moved: list[Path] = []
-        for path, (recording, events, known) in list(older.items()):
-            if recording != info.recording or not _is_all_there(events, known, new_clips):
+        for path, (recording, events, known, other_speed) in list(older.items()):
+            if recording != info.recording or not _is_all_there(events, known, new_clips, other_speed):
                 continue
             del older[path]
             if self._move_to_recycle_bin(path):
