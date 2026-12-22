@@ -166,7 +166,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         self.assertTrue(parsed.has_section)
         self.assertEqual(parsed.mode, sc.MODE_BACKGROUND)
         self.assertEqual(parsed.background_minutes, 120)
-        self.assertEqual(parsed.video_bitrate, "preset_medium")
+        self.assertEqual(parsed.video_bitrate, "preset_low")  # Apex's own value, not the general preset_medium
         self.assertEqual(parsed.video_max_height, 1080)
         self.assertEqual(parsed.max_fps, 60)
         self.assertEqual(parsed.background_record_path, r"D:\Recordings")
@@ -232,6 +232,24 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         reparsed_cleared = sc.read_game_recording_from_text(cleared)
         self.assertEqual(reparsed_cleared.mode, sc.MODE_OFF)
         self.assertEqual(reparsed_cleared.background_record_path, "")
+
+    def test_values_steam_keeps_for_apex_alone_are_shown_and_changed(self) -> None:
+        quality = '"video_bitrate"\t\t"preset_low"'
+        cfg = sc.SteamGameRecordingSettings(
+            mode=sc.MODE_BACKGROUND, background_minutes=480, video_bitrate="preset_default", background_record_path=r"D:\Recordings"
+        )
+        for own_minutes, seen, saved in ((None, 120, None), ("30", 30, "480"), ("30min", 30, "480min"), ("infinite", 120, "infinite")):
+            with self.subTest(own_minutes=own_minutes):
+                extra = f'\n\t\t\t\t"minutes"\t\t"{own_minutes}"' if own_minutes else ""
+                before = SAMPLE_LOCALCONFIG_WITH_GR.replace(quality, quality + extra)
+                self.assertEqual(sc.read_game_recording_from_text(before).background_minutes, seen)
+                after = sc.apply_game_recording_to_vdf_text(before, cfg)
+                self.assertIn('"video_bitrate"\t\t"preset_default"', after)
+                self.assertIn('"VideoBitRate"\t\t"preset_medium"', after)  # other games keep the general quality
+                if saved:
+                    self.assertIn(f'"minutes"\t\t"{saved}"', after)
+                general = "120min" if own_minutes in ("30", "30min") else "480min"
+                self.assertIn(f'"BackgroundMaxKeep"\t\t"{general}"', after)
 
     def test_vdf_insert_new_section_when_missing(self) -> None:
         parsed = sc.read_game_recording_from_text(SAMPLE_LOCALCONFIG_NO_GR)

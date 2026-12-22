@@ -690,6 +690,17 @@ def _find_all_children(entries: list[_VdfEntry] | None, key: str) -> list[_VdfEn
     return [e for e in entries if e.key.lower() == target]
 
 
+def _apex_own_values(gr: _VdfEntry | None) -> dict[str, _VdfEntry]:
+    """Settings Steam stores for Apex alone. Steam uses them instead of the general ones."""
+    per_game = _find_child(gr.children if gr is not None else None, "PerGameSettings")
+    apex = _find_child(per_game.children if per_game is not None else None, APEX_APP_ID)
+    entries = (apex.children if apex is not None else None) or []
+    own = {e.key.lower(): e for e in reversed(entries) if e.value is not None}
+    if "minutes" in own and not re.fullmatch(r"\s*\d+\s*(?:min)?\s*", own["minutes"].value, re.IGNORECASE):
+        del own["minutes"]  # "infinite" already keeps everything
+    return own
+
+
 def _parse_minutes(raw: str | None) -> int:
     if not raw:
         return DEFAULT_BACKGROUND_MINUTES
@@ -772,18 +783,13 @@ def read_game_recording_from_text(text: str) -> SteamGameRecordingSettings:
     if export_codec not in (EXPORT_CODEC_DEFAULT, EXPORT_CODEC_H264, EXPORT_CODEC_H265):
         export_codec = EXPORT_CODEC_DEFAULT
 
-    apex_disabled = False
-    apex_bitrate = ""
-    per_game = _find_child(gr.children, "PerGameSettings")
-    if per_game is not None and per_game.children is not None:
-        apex_node = _find_child(per_game.children, APEX_APP_ID)
-        if apex_node is not None and apex_node.children is not None:
-            en = _find_child(apex_node.children, "enabled")
-            if en is not None and en.value is not None and en.value.strip() == "0":
-                apex_disabled = True
-            br = _find_child(apex_node.children, "video_bitrate")
-            if br is not None and br.value is not None:
-                apex_bitrate = br.value.strip()
+    own = {key: entry.value.strip() for key, entry in _apex_own_values(gr).items()}
+    apex_disabled = own.get("enabled") == "0"
+    apex_bitrate = own.get("video_bitrate", "")
+    if apex_bitrate:
+        bitrate = apex_bitrate
+    if "minutes" in own:
+        minutes = _parse_minutes(own["minutes"])
 
     return SteamGameRecordingSettings(
         mode=mode,
@@ -955,19 +961,23 @@ def apply_game_recording_to_vdf_text(
     splices: list[tuple[int, int, str]] = []
     root_insert_blocks: list[str] = []
 
+    # Where Apex has its own value, change that one and leave the general one to the other games.
+    own = _apex_own_values(gr)
+    if "video_bitrate" in own and own["video_bitrate"].value.strip():
+        splices.append((own["video_bitrate"].val_start, own["video_bitrate"].val_end, f'"{bitrate}"'))
+        gr_keys = [item for item in gr_keys if item[0] != "VideoBitRate"]
+    if "minutes" in own:
+        unit = "min" if own["minutes"].value.strip().lower().endswith("min") else ""
+        splices.append((own["minutes"].val_start, own["minutes"].val_end, f'"{minutes}{unit}"'))
+        gr_keys = [item for item in gr_keys if item[0] != "BackgroundMaxKeep"]
+
     gr_splices, gr_block = _plan_section_splices(text, eol, "GameRecording", gr, gr_keys)
     splices.extend(gr_splices)
     if gr_block:
         root_insert_blocks.append(gr_block)
 
-    if clear_apex_disable and gr is not None and gr.children is not None:
-        per_game = _find_child(gr.children, "PerGameSettings")
-        if per_game is not None and per_game.children is not None:
-            apex_node = _find_child(per_game.children, APEX_APP_ID)
-            if apex_node is not None and apex_node.children is not None:
-                en = _find_child(apex_node.children, "enabled")
-                if en is not None and en.value is not None and en.value.strip() == "0":
-                    splices.append((en.val_start, en.val_end, '"1"'))
+    if clear_apex_disable and "enabled" in own and own["enabled"].value.strip() == "0":
+        splices.append((own["enabled"].val_start, own["enabled"].val_end, '"1"'))
 
     gs_splices, gs_block = _plan_section_splices(text, eol, "GameStream", gs, gs_keys)
     splices.extend(gs_splices)

@@ -1155,7 +1155,8 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "- Low: Smallest files.\n"
         "- Medium: Good balance of sharpness and disk space.\n"
         "- High (Steam Default): Higher bitrate.\n"
-        "- Ultra: Largest files, highest detail.",
+        "- Ultra: Largest files, highest detail.\n\n"
+        "If Steam has a separate quality for Apex, this shows and changes that one. Other games keep theirs.",
     ),
     "steam_height": (
         "Steam Max Video Height",
