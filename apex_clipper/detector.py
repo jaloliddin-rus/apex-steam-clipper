@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 import os
 from pathlib import Path
@@ -35,15 +35,23 @@ def _get_cv2() -> Any:
 # Empirically calibrated on 1920x1080 Apex Legends Steam recordings (Ranked, Wildcard, Mixtape/Control):
 # Covers personal center-bottom KNOCKED DOWN / RE-KNOCKED / ELIMINATED / SQUAD WIPE / KILLED banners
 # while excluding LOW AMMO (y~0.57), Knockdown Shield (y~0.82), upper death banners, and top-right killfeed.
-APEX_FEED_ROI_NORM: tuple[float, float, float, float] = (0.34, 0.645, 0.66, 0.800)
-_REF_W, _REF_H = 616, 168
-# While you spectate a teammate, Apex draws a solid black key-hint bar along the bottom of the screen.
-SPECTATE_STRIP_NORM: tuple[float, float, float, float] = (0.0, 0.95, 1.0, 1.0)
+# Wide enough for the start of a long "ASSIST, KNOCKED DOWN [CLAN] NAME +100" banner.
+APEX_FEED_ROI_NORM: tuple[float, float, float, float] = (0.29, 0.645, 0.71, 0.800)
+_REF_W, _REF_H = 806, 168
+# While you spectate, Apex draws a solid black key-hint bar along the bottom of the screen and, on top of its
+# centre, a plate with the watched player's name.
+SPECTATE_STRIP_NORM: tuple[float, float, float, float] = (0.0, 0.89, 1.0, 1.0)
 
 _REJECT_RE = re.compile(
-    r"ASS[I1]ST|SH[I1]ELD|PLAY[I1]NG\s*W[I1]TH\s*SQUAD|YOU\s*WERE|LOW\s*AMM|LOW\s*HEALTH"
+    r"SH[I1]ELD|PLAY[I1]NG\s*W[I1]TH\s*SQUAD|YOU\s*WERE|LOW\s*AMM|LOW\s*HEALTH"
     r"|SQUAD\s*EL[I1]M[I1]NAT|EL[I1]M[I1]NAT(?:ED|E[I1D0O])\s+BY|K[I1]LL(?:ED|EO|E0)\s+BY"
     r"|KN[O0]CK(?:ED|E0|EO|E[I1])\s*D[O0]WN\s+BY|SPECTAT[I1]NG|K[I1]LLCAM",
+    re.IGNORECASE,
+)
+# "ASSIST, KNOCKED DOWN" / "ASSIST, ELIMINATION", also when the first letters were lost while the banner fades in.
+_ASSIST_RE = re.compile(
+    r"(?:ASS[I1]S[TI1](?!S).*?|(?<![A-Z])(?:S?S?[I1])?ST\W*)"
+    r"(?=(?:RE\W*)?KN[O0]C|EL[I1]M[I1]N|K[I1]LL(?:ED|EO|E0))",
     re.IGNORECASE,
 )
 _SQUAD_WIPE_RE = re.compile(
@@ -60,7 +68,13 @@ _ELIM_RE = re.compile(
 )
 _KEYWORD_STRIP_RE = re.compile(
     r"SQUAD\s*W[I1]PE|RE[\s\-]*KN[O0]CKED|KN[O0]CK(?:ED|E0|EO|E[I1])[\sI1]*D[O0]WN"
-    r"|EL[I1]M[I1]NAT(?:ED|E[I1D0O])|RAT[I1]N[GC0O][S5]\s*K[I1]LL(?:ED|EO|E0)|K[I1]LL(?:ED|EO|E0)",
+    r"|EL[I1]M[I1]NAT(?:ED|E[I1D0O]|[I1][O0]N)|RAT[I1]N[GC0O][S5]\s*K[I1]LL(?:ED|EO|E0)|K[I1]LL(?:ED|EO|E0)",
+    re.IGNORECASE,
+)
+# Group names are the file names of the matching banner templates.
+_KEYWORD_TEMPLATE_RE = re.compile(
+    r"(?P<squad_wipe>SQUAD\s*W[I1]PE)|(?P<re_knocked>RE[\s\-]*KN[O0]C)|(?P<knocked_down>KN[O0]C)"
+    r"|(?P<eliminated>EL[I1]M[I1]N)|(?P<killed>K[I1]LL)",
     re.IGNORECASE,
 )
 
@@ -81,7 +95,7 @@ class ClipWindow:
     events: list[Event]
 
     def summary_tag(self) -> str:
-        counts = {"knock": 0, "elimination": 0, "squad_wipe": 0}
+        counts = {"knock": 0, "elimination": 0, "squad_wipe": 0, "assist": 0}
         for ev in self.events:
             counts[ev.kind] = counts.get(ev.kind, 0) + 1
         parts: list[str] = []
@@ -91,6 +105,8 @@ class ClipWindow:
             parts.append(f"{counts['knock']}knocks" if counts["knock"] > 1 else "knock")
         if counts["elimination"]:
             parts.append(f"{counts['elimination']}elims" if counts["elimination"] > 1 else "elim")
+        if counts["assist"]:
+            parts.append(f"{counts['assist']}assists" if counts["assist"] > 1 else "assist")
         return "_".join(parts) or "highlight"
 
 
@@ -98,6 +114,8 @@ def classify_banner_text(text: str) -> str | None:
     """Classify a single OCR text line from the personal center-bottom feed."""
     if not text or _REJECT_RE.search(text):
         return None
+    if _ASSIST_RE.search(text):
+        return "assist"
     if _SQUAD_WIPE_RE.search(text):
         return "squad_wipe"
     if _KNOCK_RE.search(text):
@@ -108,8 +126,16 @@ def classify_banner_text(text: str) -> str | None:
 
 
 def is_spectating(strip_bgr: np.ndarray) -> bool:
-    """Return True if the bottom strip of a full frame shows the spectate screen's black key-hint bar."""
-    return float((strip_bgr.max(axis=2) < 16).mean()) >= 0.6
+    """Return True if SPECTATE_STRIP_NORM of a full frame shows the spectate screen's black bar and name plate."""
+    h, w = strip_bgr.shape[:2]
+    if float((strip_bgr[int(h * 0.55) :].max(axis=2) < 16).mean()) < 0.6:
+        return False
+    # Inventory, map, champion and death screens have the same bar, so also look for the plate's top edge:
+    # a full line in one strong team colour (real frames: plate >= 157, other screens with the bar <= 55)
+    half = int(h * 0.9)
+    plate = strip_bgr[: int(h * 0.25), w // 2 - half : w // 2 + half].astype(np.float32)
+    one_color = plate.std(axis=1).max(axis=1) < 20
+    return bool((one_color & (np.ptp(plate.mean(axis=1), axis=1) > 100)).any())
 
 
 class ApexDetector:
@@ -194,12 +220,12 @@ class ApexDetector:
             return self._ocr
 
     @staticmethod
-    def _load_templates() -> list[np.ndarray]:
+    def _load_templates() -> dict[str, np.ndarray]:
         tpl_dir = asset_path("templates")
         if not tpl_dir.is_dir():
-            return []
+            return {}
         cv2 = _get_cv2()
-        tpls: list[np.ndarray] = []
+        tpls: dict[str, np.ndarray] = {}
         for p in sorted(tpl_dir.glob("*.png")):
             try:
                 raw = np.fromfile(str(p), dtype=np.uint8)
@@ -207,7 +233,7 @@ class ApexDetector:
             except OSError:
                 img = None
             if img is not None:
-                tpls.append(img)
+                tpls[p.stem] = img
         return tpls
 
     @staticmethod
@@ -240,13 +266,25 @@ class ApexDetector:
         if int((wmap > 110).sum()) < 80:
             return False
         mh, mw = wmap.shape[:2]
-        for tpl in self._templates:
+        for tpl in self._templates.values():
             if tpl.shape[0] > mh or tpl.shape[1] > mw:
                 continue
             res = cv2.matchTemplate(wmap, tpl, cv2.TM_CCOEFF_NORMED)
             if float(res.max()) >= self.template_threshold:
                 return True
         return False
+
+    def _keyword_x(self, norm: np.ndarray, text: str) -> int:
+        """Left edge of the banner keyword named in text. The banner is centred, so this moves only with the name."""
+        m = _KEYWORD_TEMPLATE_RE.search(text)
+        tpl = self._templates.get(m.lastgroup) if m else None
+        if tpl is None:
+            return -1
+        cv2 = _get_cv2()
+        res = cv2.matchTemplate(self._white_emphasis_map(norm), tpl, cv2.TM_CCOEFF_NORMED)
+        _, best, _, loc = cv2.minMaxLoc(res)
+        # The text is already read here, so a weaker match is enough (real frames: right place >= 0.45, wrong <= 0.39)
+        return int(loc[0]) if best >= 0.42 else -1
 
     @staticmethod
     def _has_text_candidate(frame_bgr: np.ndarray) -> bool:
@@ -373,7 +411,8 @@ class ApexDetector:
         for line_txt, score in self._merge_ocr_lines(res, self.min_score):
             kind = classify_banner_text(line_txt)
             if kind is not None:
-                events.append(Event(time_sec=time_sec, kind=kind, text=line_txt, score=score))
+                x = self._keyword_x(norm, line_txt)
+                events.append(Event(time_sec=time_sec, kind=kind, text=line_txt, score=score, x=x))
 
         if events and self.debug_dir is not None:
             safe_tag = re.sub(r"[^A-Za-z0-9_\-]", "_", tag or "session")
@@ -390,9 +429,9 @@ class ApexDetector:
 
 
 def _extract_victim(ev: Event) -> str:
-    victim = _KEYWORD_STRIP_RE.sub("", ev.text.upper())
-    # Strip trailing XP/points noise (+150, 150公, +150个) before comparing victim names
-    victim = re.sub(r"(?:\+|\s)\s*\d{2,4}.*$", "", victim)
+    victim = _KEYWORD_STRIP_RE.sub("", _ASSIST_RE.sub("", ev.text.upper()))
+    # Strip trailing XP/points noise (+150, 150公, +150个, +1OO) before comparing victim names
+    victim = re.sub(r"(?:\+\s*[\dIO]{2,4}|\s\d{2,4}).*$", "", victim)
     return re.sub(r"[^A-Z0-9]", "", victim)[:16]
 
 
@@ -402,6 +441,17 @@ def _same_victim(a: str, b: str) -> bool:
     if a in b or b in a:
         return True
     return SequenceMatcher(None, a, b).ratio() >= 0.55
+
+
+def _same_banner(entry: list, ev: Event, victim: str) -> bool:
+    kind, entry_victim, _last_t, entry_x, _idx = entry
+    both_x = ev.x >= 0 and entry_x >= 0
+    if both_x and abs(ev.x - entry_x) <= 3:
+        # "ASSIST," can be lost in one frame, but KNOCKED DOWN stays at the same place
+        return kind == ev.kind or {kind, ev.kind} == {"knock", "assist"}
+    if kind != ev.kind or (both_x and not (entry_victim and victim)):
+        return False
+    return _same_victim(entry_victim, victim)
 
 
 def merge_events(
@@ -418,15 +468,20 @@ def merge_events(
 
     ordered = sorted(events, key=lambda e: e.time_sec)
 
-    # Collapse consecutive frames showing the same (kind, fuzzy victim) banner while preserving rapid multi-knocks
+    # Collapse consecutive frames of the same banner (same place or fuzzy victim) while preserving rapid multi-knocks
     deduped: list[Event] = []
-    active_banners: list[list] = []  # [kind, victim, last_seen_t]
+    active_banners: list[list] = []  # [kind, victim, last_seen_t, x, index in deduped]
     for ev in ordered:
         v = _extract_victim(ev)
         matched = False
         for entry in active_banners:
-            if entry[0] == ev.kind and (ev.time_sec - entry[2]) <= dedupe_sec and _same_victim(entry[1], v):
+            if (ev.time_sec - entry[2]) <= dedupe_sec and _same_banner(entry, ev, v):
                 entry[2] = ev.time_sec
+                if ev.x >= 0:
+                    entry[3] = ev.x
+                if ev.kind == "assist" and entry[0] == "knock":
+                    entry[0] = "assist"
+                    deduped[entry[4]] = replace(deduped[entry[4]], kind="assist")
                 if len(v) > len(entry[1]):
                     entry[1] = v
                 matched = True
@@ -434,7 +489,7 @@ def merge_events(
         if matched:
             continue
         deduped.append(ev)
-        active_banners.append([ev.kind, v, ev.time_sec])
+        active_banners.append([ev.kind, v, ev.time_sec, ev.x, len(deduped) - 1])
 
     # Merge if events are within merge_gap OR their padded clip windows would touch/overlap
     effective_gap = max(merge_gap, pre_sec + post_sec)
