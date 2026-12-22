@@ -74,6 +74,7 @@ _LTR = Qt.LayoutDirection.LeftToRight
 
 
 def _colors(widget: QWidget) -> dict[str, str]:
+    """Light text means the dark theme."""
     return _DARK if widget.palette().text().color().lightness() > 127 else _LIGHT
 
 
