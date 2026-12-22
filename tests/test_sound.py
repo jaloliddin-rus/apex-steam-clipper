@@ -74,8 +74,8 @@ class SoundWatcherTests(unittest.TestCase):
     def setUp(self) -> None:
         self.output = FakeOutput()
         use(self, self.output)
-        self.real_game_open = sound.steam_game_is_open
-        self.game_open = self.enterContext(patch.object(sound, "steam_game_is_open", return_value=False))
+        self.real_apex_open = sound.apex_is_open
+        self.game_open = self.enterContext(patch.object(sound, "apex_is_open", return_value=False))
         self.free = self.enterContext(patch.object(sound, "screen_is_free", return_value=True))
         self.watcher = sound.SoundWatcher(lambda: "")
         self.states: list[str] = []
@@ -135,14 +135,12 @@ class SoundWatcherTests(unittest.TestCase):
             self.assertEqual([self.tick(now) for now in range(0, 60, 5)], ["bad"] * 12)
         repair.assert_called_once()
 
-    def test_no_repair_while_a_program_fills_the_screen_but_right_after_it(self) -> None:
-        self.output.error, self.free.return_value = WRONG, False
-        self.assertEqual([self.tick(now) for now in (0, 5, 70)], ["bad"] * 3)
-        self.watcher.check_now()
-        self.tick(75)
-        self.assertEqual(self.output.repairs, 0)
-        self.free.return_value = True
-        self.assertEqual(self.tick(80), "repaired")
+    def test_only_one_repair_while_a_program_fills_the_screen_and_more_after_it(self) -> None:
+        self.output.error, self.output.repair_works, self.free.return_value = WRONG, False, False
+        self.assertEqual([self.tick(now) for now in (0, 5, 70, 140)], ["bad"] * 4)
+        self.assertEqual(self.output.repairs, 1)
+        self.output.repair_works = self.free.return_value = True
+        self.assertEqual(self.tick(145), "repaired")
 
     def test_repair_that_worked_gives_no_alarm_when_the_look_after_it_fails(self) -> None:
         self.output.error, self.game_open.return_value = WRONG, True
@@ -339,9 +337,9 @@ class SoundWatcherTests(unittest.TestCase):
             with self.subTest(number=number), patch.object(sound.ctypes, "WinDLL", return_value=shell):
                 self.assertEqual(real_screen_is_free(), free)
         with patch.object(sound.winreg, "OpenKey"), patch.object(sound.winreg, "QueryValueEx") as value:
-            for app_id in (1172470, 0):
+            for app_id in (1172470, 431960, 0):  # Apex, a wallpaper program from Steam that is always open, nothing
                 value.return_value = (app_id, 4)
-                self.assertEqual(self.real_game_open(), app_id != 0)
+                self.assertEqual(self.real_apex_open(), app_id == 1172470)
 
 
 class SoundWindowTests(unittest.TestCase):

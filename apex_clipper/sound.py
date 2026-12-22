@@ -26,7 +26,7 @@ import winsound
 
 from PySide6.QtCore import QObject, Signal
 
-from apex_clipper.steam import latest_any_recording_mtime
+from apex_clipper.steam import APEX_APP_ID, latest_any_recording_mtime
 
 logger = logging.getLogger("apex_clipper")
 
@@ -233,11 +233,11 @@ def screen_is_free() -> bool:
     return result != 0 or state.value in (5, 6, 7)  # accepts notifications, quiet time, app
 
 
-def steam_game_is_open() -> bool:
-    """Steam notes in the registry which of its games is open. Only that note is read, never the game."""
+def apex_is_open() -> bool:
+    """Steam notes in the registry which of its programs was started last. Only that note is read, never the game."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
-            return winreg.QueryValueEx(key, "RunningAppID")[0] != 0
+            return winreg.QueryValueEx(key, "RunningAppID")[0] == int(APEX_APP_ID)
     except OSError:
         return False
 
@@ -265,7 +265,7 @@ class SoundWatcher(QObject):
         self._used = False  # has any program used the output since then? If not, nothing can have changed.
         self._checked_at = -math.inf
         self._repair_tried_at = -math.inf
-        self._game_was_open = False  # during that repair
+        self._apex_was_open = False  # during that repair
         self._bad_output = ""
         self._other_since: float | None = None
 
@@ -314,10 +314,10 @@ class SoundWatcher(QObject):
         if recording:
             # Steam opened the output when the game started, up to 45 seconds ago. What was wrong then stays wrong.
             if started or asked or silence or self._state == "unknown":  # until one look worked
-                # A repair just before came too late if a game was already open. If Steam did not note that, the silence
+                # A repair just before came too late if Apex was already open. If Steam did not note that, the silence
                 # tells it, 2 to 3 minutes after the start.
                 since_repair = now - self._repair_tried_at
-                too_late = since_repair < 60.0 and self._game_was_open or since_repair < 300.0 and silence
+                too_late = since_repair < 60.0 and self._apex_was_open or since_repair < 300.0 and silence
                 wrong = self._state == "bad_now" or too_late or self._clock_is_wrong()
                 self._report("bad_now" if wrong else "ok", now)
             return
@@ -346,14 +346,16 @@ class SoundWatcher(QObject):
         if not self._clock_is_wrong():
             self._report("ok", now)
         elif (
-            not screen_is_free()  # a repair interrupts the sound for a moment, so not during a film or a game
-            or self._state in ("bad", "unknown") and not asked and now - self._repair_tried_at < _CHECK_SEC
+            self._state in ("bad", "unknown")
+            and not asked
+            # A repair interrupts all sound for a moment, so during a film it is tried only once.
+            and (now - self._repair_tried_at < _CHECK_SEC or not screen_is_free())
         ):
             self._bad_output = output
             self._report("bad", now)
         else:
-            self._repair_tried_at, self._game_was_open = now, steam_game_is_open()
-            logger.info("Sound check: a game is %sopen during the repair", "" if self._game_was_open else "not ")
+            self._repair_tried_at, self._apex_was_open = now, apex_is_open()
+            logger.info("Sound check: Apex is %sopen during the repair", "" if self._apex_was_open else "not ")
             if self._repair():
                 self._report("repaired", now)
             else:
