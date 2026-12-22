@@ -59,6 +59,18 @@ class SoundWatcherTests(unittest.TestCase):
         self.watcher._tick(now, playing)
         return self.states[-1]
 
+    def next_report(self, *, ask: bool = True) -> str:
+        """Let the real thread check now, and wait for its result."""
+        app = QApplication.instance() or QApplication([])
+        known, end = len(self.states), time.monotonic() + 4
+        if ask:
+            self.watcher.check_now()
+        while len(self.states) == known:
+            self.assertLess(time.monotonic(), end, f"no report after {self.states}")
+            app.processEvents()
+            time.sleep(0.01)
+        return self.states[-1]
+
     def test_fault_that_starts_when_a_game_closes_is_repaired_before_the_next_game(self) -> None:
         self.assertEqual(self.tick(0), "ok")
         self.assertEqual(self.tick(100, playing=True), "ok")
@@ -89,6 +101,14 @@ class SoundWatcherTests(unittest.TestCase):
         with patch.object(sound, "play_silence", side_effect=OSError("a program does not let go of the format")) as repair:
             self.assertEqual([self.tick(now) for now in range(0, 60, 5)], ["bad"] * 12)
         repair.assert_called_once()
+
+    def test_repair_that_worked_gives_no_alarm_when_the_look_after_it_fails(self) -> None:
+        self.output.error = WRONG
+        with patch.object(sound, "clock_error", side_effect=[WRONG, OSError("busy")]), self.assertRaises(OSError):
+            self.tick(0)
+        self.watcher._report("unknown", 0)  # what the thread makes of it
+        self.assertEqual(self.tick(5), "ok")
+        self.assertEqual(self.output.repairs, 1)
 
     def test_failed_repair_turns_green_only_when_the_headphones_are_plugged_in_again(self) -> None:
         self.output.error, self.output.repair_works = WRONG, False
@@ -131,6 +151,14 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.output.repairs, 0)  # never touched during a game
         self.output.error = WRONG
         self.assertEqual(self.tick(60), "repaired")
+
+    def test_look_at_the_start_of_a_recording_is_repeated_until_it_works(self) -> None:
+        self.tick(0)
+        with patch.object(sound, "clock_error", side_effect=OSError("busy")), self.assertRaises(OSError):
+            self.tick(30, playing=True)
+        self.watcher._report("unknown", 30)  # what the thread makes of it
+        self.output.error = WRONG
+        self.assertEqual(self.tick(35, playing=True), "bad_now")
 
     def test_closing_apex_and_starting_it_again_after_the_alarm_works_without_a_new_alarm(self) -> None:
         self.tick(0)
@@ -175,25 +203,21 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.output.repairs, 0)
 
     def test_thread_reports_problems_goes_on_and_stops(self) -> None:
-        app = QApplication.instance() or QApplication([])
-
-        def wait_for(state: str) -> None:
-            end = time.monotonic() + 5
-            while not self.states or self.states[-1] != state:
-                self.assertLess(time.monotonic(), end, f"no {state}: {self.states}")
-                app.processEvents()
-                time.sleep(0.01)
-
+        self.addCleanup(self.watcher.stop)
         with patch.object(sound, "clock_error", side_effect=OSError("busy")):
             self.watcher.start()
-            wait_for("unknown")
-        self.watcher.check_now()
-        wait_for("ok")
+            self.assertEqual(self.next_report(ask=False), "unknown")
+        self.assertEqual(self.next_report(), "ok")
         with patch.object(sound, "output_state", side_effect=ValueError("a mistake in the app")):
-            self.watcher.check_now()
-            wait_for("unknown")  # never stay green without a check
-        self.watcher.check_now()
-        wait_for("ok")
+            self.assertEqual(self.next_report(), "unknown")  # never stay green without a check
+        self.assertEqual(self.next_report(), "ok")
+
+        self.output.error, self.output.repair_works = WRONG, False
+        self.assertEqual(self.next_report(), "bad")
+        with patch.object(sound, "clock_error", side_effect=OSError("unplugged in the middle of a check")):
+            self.assertEqual(self.next_report(), "bad")
+        self.output.id = "monitor"
+        self.assertEqual(self.next_report(), "waiting")  # and not green: the headphones are still unplugged
         self.watcher.stop()
         self.assertFalse(self.watcher._thread.is_alive())
 

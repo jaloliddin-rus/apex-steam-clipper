@@ -295,9 +295,12 @@ class SoundWatcher(QObject):
                 recording = time.time() - latest_any_recording_mtime(Path(self._recordings_dir())) < 10.0
                 self._tick(now, recording)
             except Exception as exc:  # whatever happened, the status must not stay green
-                if self._state != "unknown":
-                    logger.warning("Sound check not possible: %s", exc, exc_info=not isinstance(exc, OSError))
-                self._report("unknown", now)
+                if self._state in ("bad", "waiting") and not self._recording:
+                    self._report(self._state, now)  # for example unplugged during the check; the steps still count
+                else:
+                    if self._state != "unknown":
+                        logger.warning("Sound check not possible: %s", exc, exc_info=not isinstance(exc, OSError))
+                    self._report("unknown", now)
             self._wake.wait(5.0)
             self._wake.clear()
 
@@ -312,7 +315,7 @@ class SoundWatcher(QObject):
             # Steam opened the output when the game started, up to 45 seconds ago. What was wrong then stays wrong.
             if silence:
                 self._report("bad_now", now)
-            elif started or asked:
+            elif started or asked or self._state == "unknown":  # until one look worked
                 too_late = self._state == "bad_now" or now - self._late_repair_at < 60.0
                 self._report("bad_now" if too_late or self._clock_is_wrong() else "ok", now)
             return
@@ -338,7 +341,8 @@ class SoundWatcher(QObject):
         self._output, self._used = output, in_use  # still in use: the fault can start when that ends, so look again
         if not self._clock_is_wrong():
             self._report("ok", now)
-        elif self._state == "bad" and not asked and now - self._repair_tried_at < _CHECK_SEC:
+        elif self._state in ("bad", "unknown") and not asked and now - self._repair_tried_at < _CHECK_SEC:
+            self._bad_output = output
             self._report("bad", now)
         else:
             self._repair_tried_at = now
@@ -359,13 +363,13 @@ class SoundWatcher(QObject):
         logger.warning("Sound check: the time stamps of the sound output are wrong, trying to repair them")
         try:
             play_silence()
-            if not self._clock_is_wrong():
-                logger.info("Sound check: repaired")
-                return True
         except OSError as exc:  # must not hide the fault that was just found
             logger.warning("Sound check: %s", exc)
-        logger.warning("Sound check: the repair did not work")
-        return False
+        if self._clock_is_wrong():
+            logger.warning("Sound check: the repair did not work")
+            return False
+        logger.info("Sound check: repaired")
+        return True
 
     def _report(self, state: str, now: float) -> None:
         if state != self._state:
