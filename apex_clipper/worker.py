@@ -13,7 +13,7 @@ from PySide6.QtCore import QFile, QThread, Signal
 
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
 from apex_clipper.cli import scan_and_record, session_output_folder_name
-from apex_clipper.clip_info import parse_clip_name, recording_label
+from apex_clipper.clip_info import ClipInfo, parse_clip_name, recording_label
 from apex_clipper.config import AppConfig, is_reparse_point
 from apex_clipper.detector import ClipWindow
 from apex_clipper.steam import (
@@ -32,6 +32,9 @@ logger = logging.getLogger("apex_clipper")
 _NO_FOLDER = "Recordings folder not found. Choose it in Settings."
 # The names that the app gives its clips. A clip that the player copied, edited or renamed never counts as an older copy.
 _OWN_NAME_RE = re.compile(r"apex_[\w-]+?_\d+m\d\ds(?:_\d*(?:wipe|knock|elim|assist)s?)+(?:_new)?\.mp4")
+# The clips that were there before a scan: file -> (recording, earliest and latest time of each event in the clip).
+# The times count from the start of the recording, as in the names.
+_OlderClips = dict[Path, tuple[str, list[tuple[float, float]]]]
 
 
 def _failure_cause(exc: Exception) -> str:
@@ -96,11 +99,11 @@ def _scan_label(sess: SteamSession, number: int, total: int) -> str:
     return f"{label} ({number} of {total})" if total > 1 else label
 
 
-def _clip_place(path: Path) -> tuple[str, float, float] | None:
-    """(recording, start, end) in seconds of the recording. None if the app did not name the file or cannot read it."""
+def _own_clip(path: Path) -> tuple[ClipInfo, float] | None:
+    """What the name of a clip says, and its length. None if the app did not name the file or cannot read it."""
     info = parse_clip_name(path.name) if _OWN_NAME_RE.fullmatch(path.name) else None
     length = probe_mp4_duration_fast(path) if info else 0.0
-    return (info.recording, info.start_sec, info.start_sec + length) if length > 0 else None
+    return (info, length) if length > 0 else None
 
 
 class WatcherWorker(QThread):
@@ -387,7 +390,8 @@ class WatcherWorker(QThread):
     ) -> list | None:
         """Scan one session. None means interrupted; the fights finished before that stay saved and recorded."""
         status_txt = f"Scanning {label}"
-        older = self._older_clips(Path(cfg.output_dir), sess, 0 if force else cache.resume_index(sess))
+        older = self._older_clips(cache, sess, 0 if force else cache.resume_index(sess))
+        shown: list[tuple[float, float]] = []
 
         def on_prog(cur: float, tot: float, _hits: int) -> None:
             pct = min(100, int(round(100.0 * cur / max(1.0, tot))))
@@ -397,7 +401,11 @@ class WatcherWorker(QThread):
             info = parse_clip_name(path.name)
             saved_titles.append(info.title if info else win.summary_tag())
             self.clip_saved.emit(str(path), win.marks)
-            moved = self._replace_older_clips(older, sess, win, path)
+            # Not only with record(): a scan that is stopped may never get there, and the older clip with its marks goes now.
+            cache.load()
+            cache.clip_events[f"{path.parent.name}/{path.name}"] = win.marks
+            cache.save()
+            moved = self._replace_older_clips(older, shown, sess, win, path)
             if moved:
                 replaced.extend(moved)
                 self.copies_replaced.emit(str(path), [str(old) for old in moved])
@@ -443,36 +451,54 @@ class WatcherWorker(QThread):
                 self._failed_auto_chunks.pop(sess.session_id, None)
         return res
 
-    def _older_clips(self, output_dir: Path, sess: SteamSession, first_idx: int) -> dict[Path, tuple[str, float, float]]:
-        """The clips that are there before a scan: file -> _clip_place. Only from the part that it scans (again)."""
-        from_sec = (sess.video_chunks[first_idx][0] - 1) * sess.seg_duration
-        older: dict[Path, tuple[str, float, float]] = {}
-        for folder in (output_dir, output_dir / session_output_folder_name(sess)):  # version 0.1.0 used no subfolders
+    def _older_clips(self, cache: SessionCache, sess: SteamSession, first_idx: int) -> _OlderClips:
+        """The clips that are there before a scan. Only from the part that it scans (again)."""
+        out, seg = cache.output_dir, sess.seg_duration
+        from_sec = (sess.video_chunks[first_idx][0] - 1) * seg
+        older: _OlderClips = {}
+        for folder in (out, out / session_output_folder_name(sess)):  # version 0.1.0 used no subfolders
             if is_reparse_point(folder):
                 break  # never leave the clips folder
             for path in folder.glob("apex_*.mp4"):
-                place = None if is_reparse_point(path) else _clip_place(path)
-                if place and place[1] >= from_sec:
-                    older[path] = place
+                clip = None if is_reparse_point(path) else _own_clip(path)
+                if clip is None:
+                    continue
+                info, length = clip
+                # The name is rounded to a second, so the file may begin one chunk earlier than it says.
+                early, late = (sec // seg * seg for sec in (info.start_sec - 0.5, info.start_sec))
+                marks = cache.clip_events.get(path.relative_to(out).as_posix(), ())
+                events = [(early + sec, late + sec) for sec, _kind in marks]
+                if not events:  # not known: it can be anywhere but in the first 3 s, the shortest time before an event
+                    events = [(early + 4.0, late + length - 1.0)]
+                if events[0][0] >= from_sec:
+                    older[path] = info.recording, events
         return older
 
     def _replace_older_clips(
-        self, older: dict[Path, tuple[str, float, float]], sess: SteamSession, win: ClipWindow, new: Path
+        self, older: _OlderClips, shown: list[tuple[float, float]], sess: SteamSession, win: ClipWindow, new: Path
     ) -> list[Path]:
-        """Move older clips to the Recycle Bin if at least half of them is in the new clip. Returns what was moved."""
+        """Move older clips to the Recycle Bin once the new ones show everything that happens in them.
+
+        shown: from when to when each new clip of this scan goes. This one is added. Returns what was moved.
+        """
         for path in [path for path in older if path.name == new.name]:
             del older[path]  # this scan has just written it again
-        place = _clip_place(new)
-        first_chunk = sess.video_chunks[sess.chunk_index_for_time(win.start_sec)][1]
-        if place is None or win.cut or win.start_sec < 0 or not first_chunk.exists():
+        clip = _own_clip(new)
+        first_num, first_chunk = sess.video_chunks[sess.chunk_index_for_time(win.start_sec)]
+        if clip is None or win.cut or win.start_sec < 0 or not first_chunk.exists():
             return []  # Steam has deleted the start of this fight, so an older clip of it is better
+        info, length = clip
+        begin = (first_num - 1) * sess.seg_duration
+        shown.append((begin + 1.0, begin + length - 1.0))  # an event right at the edge would not really be in it
         moved: list[Path] = []
-        for path, (recording, start, end) in list(older.items()):
-            if recording != place[0] or min(end, place[2]) - max(start, place[1]) < (end - start) / 2:
+        for path, (recording, events) in list(older.items()):
+            if recording != info.recording or not all(
+                any(start <= early and late <= end for start, end in shown) for early, late in events
+            ):
                 continue
+            del older[path]
             if self._move_to_recycle_bin(path):
                 logger.info("%s went to the Recycle Bin, because %s is saved now", path, new.name)
-                del older[path]
                 moved.append(path)
             else:
                 logger.warning("%s could not be moved to the Recycle Bin, so it stays next to %s", path, new.name)

@@ -237,8 +237,13 @@ class OlderCopiesTests(ScanCase):
         super().setUp()
         self.folder = self.out / "2026-01-01_01-00-00"
 
-    def older(self, name: str, seconds: float = 9.0, folder: Path | None = None) -> Path:
-        return write_clip((folder or self.folder) / f"{self.CLIP}{name}.mp4", seconds)
+    def older(self, name: str, seconds: float = 9.0, folder: Path | None = None, events: tuple[float, ...] = ()) -> Path:
+        """A clip from before. events: when something happens in it, if that is known."""
+        path = write_clip((folder or self.folder) / f"{self.CLIP}{name}.mp4", seconds)
+        cache = SessionCache(self.out)
+        cache.clip_events[path.relative_to(self.out).as_posix()] = [(sec, "knock") for sec in events]
+        cache.save()
+        return path
 
     def worker(self) -> worker.WatcherWorker:
         w = super().worker()
@@ -251,20 +256,19 @@ class OlderCopiesTests(ScanCase):
         gone = [
             self.older("00m15s_2knocks"),
             self.older("00m15s_knock_new"),
-            self.older("00m20s_elim", 8.0),  # 20 to 28 s, so half of it
-            self.older("00m07s_wipe_2knocks_elim", 16.0),  # 7 to 23 s, so half of it
+            self.older("00m04s_2elims", 60.0, events=(15.0, 28.0)),  # everything that happens in it is in the new clip
+            self.older("00m20s_elim", 8.0),
             self.older("c00006_00m03s_assist"),  # chunk 6 starts at 15 s
             self.older("00m16s_3knocks", folder=self.out),  # version 0.1.0 had no folder for each recording
         ]
         stay = [
-            self.older("00m15s_2wipe", 18.4),
-            self.older("00m21s_elim", 8.0),
-            self.older("00m06s_wipe_elim", 16.0),
-            self.older("00m24s_2knocks"),
+            self.older("00m04s_3elims", 60.0, events=(15.0, 28.0, 45.0)),
+            self.older("00m15s_2wipe", 30.0),
+            self.older("00m30s_2knocks"),
             self.older("00m40s_knock"),
             self.older("00m15s_2knocks - Copy"),
             self.older("00m15s_2knocks_edit"),
-            self.older("00m15s_knock", folder=self.out),  # the same name
+            self.older("00m15s_knock_elim", folder=self.out),  # the same name
             write_clip(self.folder / "apex_20260102_010000_00m15s_2knocks.mp4", 9.0),  # another recording
             write_clip(self.folder / "my own.mp4", 9.0),
             write_clip(self.folder / f"{self.CLIP}00m15s_2elims.mov", 9.0),
@@ -274,52 +278,121 @@ class OlderCopiesTests(ScanCase):
         link = self.older("00m15s_2assists")
         w = self.worker()
         with patch.object(worker, "is_reparse_point", side_effect=lambda path: path == link):
-            self.manual(w, FakeDetector((21, "knock")), self.record())  # its clip shows 15 to 24 s
+            self.manual(w, FakeDetector((21, "knock"), (30, "elimination")), self.record())  # its clip shows 15 to 33 s
         self.assertEqual([path.name for path in gone if path.exists()], [])
         self.assertEqual([path.name for path in (*stay, broken, link) if not path.exists()], [])
-        new = f"{self.CLIP}00m15s_knock.mp4"
+        new = f"{self.CLIP}00m15s_knock_elim.mp4"
         self.assertEqual([told[0] for told in self.told], [new, new])  # first the new clip, then what it replaces
         self.assertEqual(sorted(self.told[1][1]), sorted(map(str, gone)))
         self.assertEqual(self.batches, [(1, "1 new clip saved. 6 older copies went to the Recycle Bin.")])
 
-    def test_exactly_half_is_enough_and_a_moment_less_is_not(self) -> None:
+    def test_what_counts_as_shown_by_a_new_clip(self) -> None:
         sess = self.record()
-        new = self.older("00m15s_knock")
-        for name, seconds, goes in (
-            ("00m15s_wipe", 18.0, True), ("00m15s_wipe", 18.002, False),
-            ("00m06s_wipe", 18.0, True), ("00m05s_wipe", 18.0, False),
-            ("00m24s_wipe", 3.0, False), ("00m00s_wipe", 15.0, False), ("00m18s_wipe", 1.0, True),
+        new = self.older("00m17s_knock_elim", 18.0)  # it really shows 15 to 33 s
+        for name, seconds, events, goes in (
+            # An event has to be a second away from both ends. The clip can be much longer.
+            ("00m16s_wipe", 60.0, (1.0, 17.0), True), ("00m16s_wipe", 60.0, (0.9,), False), ("00m16s_wipe", 60.0, (17.1,), False),
+            ("00m16s_wipe", 60.0, (5.0, 40.0), False),
+            # 14.6 s is 15 s in the name too, and then the file begins at 12 s.
+            ("00m15s_wipe", 60.0, (4.0, 17.0), True), ("00m15s_wipe", 60.0, (3.9,), False), ("00m15s_wipe", 60.0, (17.1,), False),
+            # Not known when something happens: all but the first 3 seconds must be there.
+            ("00m13s_wipe", 21.0, (), True), ("00m12s_wipe", 18.0, (), False), ("00m15s_wipe", 18.0, (), True),
+            ("00m15s_wipe", 18.02, (), False), ("00m30s_wipe", 3.0, (), True), ("00m30s_wipe", 3.02, (), False),
         ):
-            with self.subTest(name=name, seconds=seconds):
-                old = self.older(name, seconds)
+            with self.subTest(name=name, seconds=seconds, events=events):
+                old = self.older(name, seconds, events=events)
                 w = self.worker()
-                older = w._older_clips(self.out, sess, 0)
-                moved = w._replace_older_clips(older, sess, ClipWindow(15.0, 24.0, []), new)
+                older = w._older_clips(SessionCache(self.out), sess, 0)
+                moved = w._replace_older_clips(older, [], sess, ClipWindow(15.0, 33.0, []), new)
                 self.assertEqual((moved, old.exists()), ([old] if goes else [], not goes))
                 self.assertEqual(old in older, not goes)
+
+    def test_clip_stays_if_the_new_scan_misses_something_that_happens_in_it(self) -> None:
+        fight = (21, "knock"), (28, "elimination"), (36, "squad_wipe")
+        self.manual(self.worker(), FakeDetector(*fight), self.record())
+        self.manual(self.worker(), FakeDetector(*fight[:2]), self.record(), force=True)
+        self.assertEqual(self.clips(), {"00m15s_wipe_knock_elim": 24, "00m15s_knock_elim": 18})
+        self.assertEqual(self.batches, [(1, "1 clip saved.")])
+
+    def test_clip_with_two_fights_stays_until_both_are_saved_again(self) -> None:
+        fights = (12, "knock"), (20, "knock"), (28, "knock"), (46, "squad_wipe")
+        self.cfg.merge_gap = 20.0
+        self.manual(self.worker(), FakeDetector(*fights), self.record())
+        old, new = "00m06s_wipe_3knocks", {"00m06s_3knocks": 27, "00m40s_wipe": 12}
+        self.cfg.merge_gap = 9.0
+        w = self.worker()
+        w.clip_saved.connect(lambda *_: w.cancel_current_scan())
+        self.manual(w, FakeDetector(*fights), self.record(), force=True)
+        self.assertEqual(self.clips(), {old: 45, "00m06s_3knocks": 27})
+        self.manual(self.worker(), FakeDetector(*fights), self.record(), force=True)
+        self.assertEqual(self.clips(), new)
+        first, second = (f"{self.CLIP}{name}.mp4" for name in new)
+        self.assertEqual(self.told, [(first,), (second,), (second, [str(self.folder / f"{self.CLIP}{old}.mp4")])])
+
+    def test_shorter_clips_replace_the_longer_ones(self) -> None:
+        fights = FakeDetector((20, "knock"), (62, "squad_wipe"), (103, "elimination"), (145, "knock"))
+        self.cfg.pre_sec, self.cfg.post_sec = 15.0, 8.0
+        self.manual(self.worker(), fights, self.record(1, 60))
+        self.cfg.pre_sec, self.cfg.post_sec = 5.0, 3.0
+        self.manual(self.worker(), fights, self.record(1, 60), force=True)
+        self.assertEqual(self.clips(), {"00m15s_knock": 9, "00m57s_wipe": 9, "01m38s_elim": 12, "02m20s_knock": 12})
+        self.assertEqual(self.batches, [(4, "4 clips saved. 4 older copies went to the Recycle Bin.")])
+
+    def test_copy_of_a_fight_goes_also_if_the_scan_was_interrupted_in_it(self) -> None:
+        self.cfg.pre_sec = 15.0
+        self.manual(self.worker(), FakeDetector((57, "knock")), self.record(1, 40))
+        SessionCache(self.out).clear()
+        self.cfg.pre_sec = 12.0
+        w = self.worker()
+        self.auto(w, FakeDetector((57, "knock"), hook=lambda sec: sec == 70 and w.cancel_current_scan()))
+        self.assertEqual((self.entry()[0], self.clips()), (18, {"00m42s_knock": 18}))  # it goes on at 54 s
+        self.auto(self.worker(), FakeDetector((57, "knock")))
+        self.assertEqual(self.clips(), {"00m45s_knock": 15})
+
+    def test_event_times_of_new_clips_are_kept_if_the_scan_is_stopped(self) -> None:
+        self.manual(self.worker(), FakeDetector((6, "knock"), (18, "knock")), self.record())
+        for again, kind, name in ((True, "squad_wipe", "00m00s_wipe"), (False, "elimination", "00m00s_elim")):
+            with self.subTest(again=again):
+                if not again:
+                    SessionCache(self.out).clear()
+                scanned = SessionCache(self.out).get(SID)
+                w = self.worker()
+                w.clip_saved.connect(lambda *_: w.cancel_current_scan())  # before this part of the recording is done
+                self.manual(w, FakeDetector((6, kind), (18, "knock")), self.record(), force=again)
+                self.assertEqual(self.clips(), {name: 9, "00m12s_knock": 9})  # the older copy is in the Recycle Bin
+                self.assertEqual(self.marks()[name], [(6.0, kind)])
+                self.assertEqual(SessionCache(self.out).get(SID), scanned)
+
+    def test_history_that_is_forgotten_during_a_scan_stays_forgotten(self) -> None:
+        self.manual(self.worker(), FakeDetector(), self.record(sid=SID2))
+        w = self.worker()
+        w.clip_saved.connect(lambda *_: SessionCache(self.out).clear())  # the question was open when Auto-Watch began
+        self.record()
+        self.auto(w, FakeDetector((12, "knock"), hook=lambda sec: sec == 40 and w.cancel_current_scan()))
+        self.assertEqual((self.entry()[0], SessionCache(self.out).get(SID2)), (10, None))
 
     def test_clip_of_the_same_scan_is_never_an_older_copy(self) -> None:
         sess = self.record()
         first = self.older("00m15s_knock")
         w = self.worker()
-        older = w._older_clips(self.out, sess, 0)
+        older = w._older_clips(SessionCache(self.out), sess, 0)
         self.assertIn(first, older)
         window = ClipWindow(15.0, 24.0, [])
-        self.assertEqual(w._replace_older_clips(older, sess, window, first), [])  # this scan has written it again
-        self.assertEqual(w._replace_older_clips(older, sess, window, self.older("00m14s_wipe")), [])
+        self.assertEqual(w._replace_older_clips(older, [], sess, window, first), [])  # this scan has written it again
+        self.assertEqual(w._replace_older_clips(older, [], sess, window, self.older("00m14s_wipe")), [])
         self.assertTrue(first.exists())
 
     def test_clip_whose_start_steam_deleted_replaces_nothing(self) -> None:
         self.record()
         self.delete(1, 6)  # up to 18 s
-        old = [self.older("00m15s_2knocks"), self.older("00m18s_wipe", 6.0)]
+        old = [self.older("00m17s_2knocks", 8.0), self.older("00m18s_wipe", 6.0)]
         for _ in range(2):  # the second time there is a clip with this name already
             self.manual(self.worker(), FakeDetector((21, "knock")), parse_session(self.root / "video" / SID), force=True)
             self.assertEqual([clip.exists() for clip in old], [True, True])
         self.assertEqual(self.clips()["00m15s_knock"], 6)
 
     def test_start_that_steam_deletes_during_the_scan(self) -> None:
-        old = self.older("00m15s_2knocks")
+        old = self.older("00m18s_2knocks", 6.0)
         for there_already in (False, True):
             with self.subTest(there_already=there_already):
                 if there_already:
@@ -363,8 +436,8 @@ class OlderCopiesTests(ScanCase):
 
     def test_nothing_behind_a_junction_is_touched(self) -> None:
         real = self.root / "real"
-        old = self.older("00m15s_2knocks", folder=real / self.folder.name)
-        loose = self.older("00m15s_2knocks", folder=real)
+        old = write_clip(real / self.folder.name / f"{self.CLIP}00m15s_2knocks.mp4", 9.0)
+        loose = write_clip(real / f"{self.CLIP}00m15s_2knocks.mp4", 9.0)
         _winapi.CreateJunction(str(real), str(self.out))
         self.addCleanup(os.rmdir, self.out)
         self.manual(self.worker(), FakeDetector((21, "knock")), self.record())
