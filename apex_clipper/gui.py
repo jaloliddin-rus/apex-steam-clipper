@@ -1101,7 +1101,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "speed_mode": (
         "Scan Speed Mode",
-        "Choose between full accuracy or ultra-fast keyframe scanning.",
+        "Choose between full accuracy or faster keyframe scanning.",
         "Controls how closely Apex Clipper checks your recordings.\n\n"
         "Default: Accurate. If you allow the local hardware check, 'Reset to Recommended' chooses what fits your PC "
         "(Turbo on low-spec CPU-only laptops).\n\n"
@@ -1165,7 +1165,7 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "autostart": (
         "Start Automatically With Windows",
-        "Launches Apex Clipper quietly in the system tray when Windows starts.",
+        "Starts Apex Clipper in the system tray when Windows starts.",
         "Starts Apex Clipper minimized in your Windows system tray whenever you log in, "
         "so Auto-Watch runs hands-free.\n\n"
         "Default: Off.\n\n"
@@ -1251,11 +1251,11 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     "steam_codec": (
         "Recording Codec (H.264 / H.265)",
         "Video format Steam records in. Apex Clipper always exports compatible H.264 clips.",
-        "- H.264: Recommended. Apex Clipper copies your clips straight out in under a second with zero re-encoding, "
-        "at full original quality, ready for WhatsApp, Discord, phones, and browsers.\n"
-        "- H.265 / HEVC: Slightly sharper Steam recording (requires GPU Hardware Encoding). Apex Clipper automatically "
+        "- H.264: Recommended. Apex Clipper copies your clips in under a second with no re-encoding, "
+        "at original quality, ready for WhatsApp, Discord, phones, and browsers.\n"
+        "- H.265 / HEVC: Slightly sharper Steam recordings (requires GPU Hardware Encoding). Apex Clipper "
         "converts H.265 clips to full-resolution, full-framerate H.264 on export so they still play everywhere.\n\n"
-        "The disk space depends on quality, height and length, not on the codec.",
+        "Disk space depends on quality, height, and length, not on the codec.",
     ),
     "steam_audio": (
         "Steam Audio Source",
@@ -1274,14 +1274,12 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "- Auto Gain Control: Automatically levels loud/quiet microphone volume.",
     ),
     "allow_hardware_detection": (
-        "Local Hardware Auto-Tuning & Privacy",
-        "Optional offline hardware check to pick the best defaults for your PC.",
-        "When turned on, Apex Clipper checks your GPU, CPU threads, RAM, primary screen size, and free disk space "
-        "locally in memory to choose the best detection and Steam recording defaults for your PC.\n\n"
-        "Privacy guarantee:\n"
-        "- 100% local and offline — Apex Clipper is strictly a local clipping tool.\n"
-        "- Zero data collection, zero analytics, zero network uploads.\n"
-        "- Your hardware details are NEVER saved to settings, scan history, or logs.\n\n"
+        "Local Hardware Check & Privacy",
+        "Optional offline check to pick defaults for your PC.",
+        "When turned on, Apex Clipper checks your GPU, CPU threads, RAM, screen size, and free disk space "
+        "in memory to pick scan and Steam recording defaults for your PC.\n\n"
+        "Everything stays on your PC. Apex Clipper has no accounts, no analytics, and makes no network uploads. "
+        "Your hardware details are never saved to settings, scan history, or logs.\n\n"
         "If turned off, Apex Clipper checks none of this. 'Reset to Recommended' then sets standard defaults.",
     ),
 }
@@ -1459,7 +1457,7 @@ class FirstRunSetupDialog(QDialog):
         self._steam_detected_dir: str = ""
 
         self.setWindowTitle(
-            "Welcome to Apex Clipper — Select Steam Recordings Folder"
+            "Welcome to Apex Clipper: Select Steam Recordings Folder"
             if is_first_run
             else "Setup Steam Recordings Folder"
         )
@@ -1600,7 +1598,7 @@ class FirstRunSetupDialog(QDialog):
         hw_lay.setContentsMargins(14, 10, 14, 10)
         hw_lay.setSpacing(4)
 
-        hw_title = QLabel("Optional: Local Hardware Auto-Tuning (100% Private)")
+        hw_title = QLabel("Optional: Local hardware check")
         hw_title.setStyleSheet("font-weight: 700; background: transparent;")
         hw_lay.addWidget(hw_title)
 
@@ -1617,8 +1615,8 @@ class FirstRunSetupDialog(QDialog):
         hw_lay.addWidget(self.lbl_hw_preview)
 
         privacy_note = QLabel(
-            "Privacy: Apex Clipper is strictly a local clipping tool. Nothing is collected, saved, or sent anywhere — "
-            "everything runs 100% offline on your PC. You can change this anytime in Settings."
+            "Your PC details stay in memory only and are never saved or sent anywhere. "
+            "You can change this anytime in Settings."
         )
         privacy_note.setObjectName("MutedHint")
         privacy_note.setWordWrap(True)
@@ -1660,7 +1658,7 @@ class FirstRunSetupDialog(QDialog):
             )
         else:
             self.lbl_hw_preview.setText(
-                "Hardware check is off — Apex Clipper will use standard defaults (Accurate · Auto GPU · 2 workers · 1 fps)."
+                "Hardware check is off. Apex Clipper will use standard defaults (Accurate, Auto GPU, 2 workers, 1 fps)."
                 if self._is_first_run
                 else "Hardware check is off. Your scan settings stay as they are."
             )
@@ -1716,7 +1714,7 @@ class FirstRunSetupDialog(QDialog):
             game_only = gr.audio_option == AUDIO_GAME_ONLY
             self.lbl_steam_summary_badge.setProperty("steamState", "warn" if game_only else "ok")
             self.lbl_steam_summary_note.setText(
-                f"{who} — Background recording active ({gr.background_minutes} min, {gr.quality_short_label()}, "
+                f"{who}: Background recording active ({gr.background_minutes} min, {gr.quality_short_label()}, "
                 f"{gr.height_short_label()}, {gr.audio_short_label()})."
                 + (" Apex sound may be missing: choose All system audio in Settings." if game_only else "")
             )
@@ -1724,19 +1722,19 @@ class FirstRunSetupDialog(QDialog):
             self.lbl_steam_summary_badge.setText("Apex Recording: Disabled")
             self.lbl_steam_summary_badge.setProperty("steamState", "warn")
             self.lbl_steam_summary_note.setText(
-                f"{who} — Background recording is ON, but Apex Legends is disabled per-game. You can re-enable it in Settings."
+                f"{who}: Background recording is ON, but Apex Legends is disabled per-game. You can re-enable it in Settings."
             )
         elif gr.mode == MODE_MANUAL:
             self.lbl_steam_summary_badge.setText("Steam Recording: Manual")
             self.lbl_steam_summary_badge.setProperty("steamState", "warn")
             self.lbl_steam_summary_note.setText(
-                f"{who} — Steam is set to Manual Recording. Apex Clipper then finds only what you record by hand."
+                f"{who}: Steam is set to Manual Recording. Apex Clipper then finds only what you record by hand."
             )
         else:
             self.lbl_steam_summary_badge.setText("Steam Recording: OFF")
             self.lbl_steam_summary_badge.setProperty("steamState", "off")
             self.lbl_steam_summary_note.setText(
-                f"{who} — Steam Background Recording is OFF. Enable it in Steam or in Apex Clipper Settings (while Steam is closed)."
+                f"{who}: Steam Background Recording is OFF. Enable it in Steam or in Apex Clipper Settings (while Steam is closed)."
             )
         _repolish(self.lbl_steam_summary_badge)
 
@@ -1770,7 +1768,7 @@ class FirstRunSetupDialog(QDialog):
 
         mpd_note = " (session.mpd found)" if res.has_session_mpd else " (contains bg_* or fg_* folders with session.mpd)"
         self.chk_video.setText(_mark(res.has_video_dir, f"video/ folder{mpd_note}"))
-        self.chk_clips.setText(_mark(res.has_clips_dir, "clips/ folder (optional — holds saved Steam clip_* folders)"))
+        self.chk_clips.setText(_mark(res.has_clips_dir, "clips/ folder (optional, holds saved Steam clip_* folders)"))
         self.chk_timelines.setText(_mark(res.has_timelines_dir, "timelines/ folder (Steam recording timeline data)"))
         self.chk_pb.setText(_mark(res.has_gamerecording_pb, "gamerecording.pb (Steam Game Recording index file)"))
 
@@ -1787,7 +1785,7 @@ class SoundDialog(QDialog):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Apex Clipper — Sound check")
+        self.setWindowTitle("Apex Clipper: Sound check")
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)  # never take the keyboard from another program
         self.setMinimumWidth(440)
         lay = QVBoxLayout(self)
@@ -2447,7 +2445,7 @@ class MainWindow(QMainWindow):
         at_hdr = QHBoxLayout()
         at_hdr.setSpacing(8)
         self.cb_allow_hw_detect = QCheckBox(
-            "Allow local hardware check to auto-tune defaults (100% offline — no data collected, saved, or sent)"
+            "Allow local hardware check to pick defaults (never saved or sent)"
         )
         self.cb_allow_hw_detect.setStyleSheet("font-weight: 600;")
         self.cb_allow_hw_detect.setChecked(bool(self.cfg.allow_hardware_detection))
@@ -2534,8 +2532,8 @@ class MainWindow(QMainWindow):
         adv_label_w = app_label_w - 14
 
         self.cmb_speed = QComboBox()
-        self.cmb_speed.addItem("Accurate — GPU + Template Filter (~1 fps, full recall)", "accurate")
-        self.cmb_speed.addItem("Turbo — 3s Keyframes (~4x faster, can miss brief single knocks)", "turbo")
+        self.cmb_speed.addItem("Accurate (GPU + template filter, ~1 fps, full recall)", "accurate")
+        self.cmb_speed.addItem("Turbo (3s keyframes, ~4x faster, can miss brief single knocks)", "turbo")
         self.cmb_speed.setMaximumWidth(460)
         self.cmb_speed.currentIndexChanged.connect(self._update_speed_dependent_controls)
         adv_form.addRow(
@@ -2554,7 +2552,7 @@ class MainWindow(QMainWindow):
         )
 
         self.cmb_workers = QComboBox()
-        self.cmb_workers.addItem("Auto (Standard — 2 workers)", 0)
+        self.cmb_workers.addItem("Auto (Standard, 2 workers)", 0)
         self.cmb_workers.addItem("1 worker (Lightest background load)", 1)
         self.cmb_workers.addItem("2 workers (Balanced)", 2)
         self.cmb_workers.addItem("4 workers (Fastest)", 4)
@@ -2788,7 +2786,7 @@ class MainWindow(QMainWindow):
             self._with_info(self.cmb_steam_fps, "steam_fps"),
         )
 
-        self.cb_steam_hw_encode = QCheckBox("Use GPU Hardware Encoding (Recommended — lowest FPS impact)")
+        self.cb_steam_hw_encode = QCheckBox("Use GPU Hardware Encoding (Recommended, lowest FPS impact)")
         self.cb_steam_hw_encode.toggled.connect(self._update_steam_dependent_controls)
         sadv_form.addRow(
             self._aligned_label("Video Encoder:", sadv_label_w),
@@ -2796,8 +2794,8 @@ class MainWindow(QMainWindow):
         )
 
         self.cmb_steam_codec = QComboBox()
-        self.cmb_steam_codec.addItem("H.264 (Recommended — instant clip export)", "h264")
-        self.cmb_steam_codec.addItem("H.265 / HEVC (GPU only — converts on export)", "h265")
+        self.cmb_steam_codec.addItem("H.264 (Recommended, instant clip export)", "h264")
+        self.cmb_steam_codec.addItem("H.265 / HEVC (GPU only, converts on export)", "h265")
         self.cmb_steam_codec.setMaximumWidth(400)
         sadv_form.addRow(
             self._aligned_label("Recording Codec:", sadv_label_w),
@@ -3021,10 +3019,10 @@ class MainWindow(QMainWindow):
             dev = str(self.cmb_device.currentData() or "auto")
             auto_w = recommend_auto_decode_workers(detect_hardware(), dev)
             self.cmb_workers.setItemText(
-                0, f"Auto (Recommended for your PC — {auto_w} worker{'s' if auto_w != 1 else ''})"
+                0, f"Auto (Recommended for your PC, {auto_w} worker{'s' if auto_w != 1 else ''})"
             )
         else:
-            self.cmb_workers.setItemText(0, "Auto (Standard — 2 workers)")
+            self.cmb_workers.setItemText(0, "Auto (Standard, 2 workers)")
 
     def _setup_player(self) -> None:
         self.player = QMediaPlayer(self)
@@ -3041,7 +3039,7 @@ class MainWindow(QMainWindow):
     def _setup_tray(self) -> None:
         self._tray_message_opens_clips = False
         self.tray = QSystemTrayIcon(self.app_icon, self)
-        self.tray.setToolTip("Apex Clipper — Watching")
+        self.tray.setToolTip("Apex Clipper: Watching")
 
         menu = QMenu(self)
         act_open = QAction("Open Apex Clipper", self)
@@ -4915,8 +4913,7 @@ class MainWindow(QMainWindow):
                 "Allow Local Hardware Check?",
                 "To pick the best Steam Game Recording settings for your PC, Apex Clipper needs permission to check "
                 "your GPU, CPU threads, RAM, screen resolution, and free disk space locally.\n\n"
-                "100% local & private: Nothing is collected, saved, or sent anywhere. "
-                "Apex Clipper is strictly a local clipping tool.\n\n"
+                "Your hardware details stay in memory only and are never saved or sent anywhere.\n\n"
                 "Allow local hardware check?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
@@ -4950,7 +4947,7 @@ class MainWindow(QMainWindow):
         color = "#15803d" if self.cfg.theme == "light" else "#38bdf8"
         self.lbl_steam_feedback.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;")
         what_now = "review or change them, then click Apply." if self._steam_needs_apply() else "Steam is already set like this."
-        self.lbl_steam_feedback.setText(f"{reason} — {what_now}")
+        self.lbl_steam_feedback.setText(f"{reason}. {what_now[0].upper()}{what_now[1:]}")
 
     def _settings_tab_open(self) -> bool:
         return self.isVisible() and not self.isMinimized() and self.tabs.currentIndex() == 2
@@ -4989,12 +4986,12 @@ class MainWindow(QMainWindow):
             self.lbl_steam_gate.setProperty("gateState", "locked")
         elif state == "file_busy":
             self.lbl_steam_gate.setText(
-                "Steam is closing and still holding localconfig.vdf — waiting automatically for it to release the file..."
+                "Steam is closing and still holding localconfig.vdf. Waiting for it to release the file..."
             )
             self.lbl_steam_gate.setProperty("gateState", "locked")
         elif state == "read_only":
             self.lbl_steam_gate.setText(
-                "Steam localconfig.vdf is read-only or access was denied — check file permissions before applying."
+                "Steam localconfig.vdf is read-only or access was denied. Check file permissions before applying."
             )
             self.lbl_steam_gate.setProperty("gateState", "unavailable")
         elif ready:
@@ -5079,7 +5076,7 @@ class MainWindow(QMainWindow):
         if gr.is_recording_apex_in_background:
             game_only = gr.audio_option == AUDIO_GAME_ONLY
             self.lbl_steam_status.setText(
-                f"Background ON — {gr.background_minutes} min · {gr.quality_short_label()} · "
+                f"Background ON: {gr.background_minutes} min · {gr.quality_short_label()} · "
                 f"{gr.height_short_label()} · {gr.max_fps} fps · {gr.effective_codec_label}\n"
                 f"{gr.audio_short_label()}{': Apex sound may be missing' if game_only else ''}"
             )
@@ -5129,7 +5126,7 @@ class MainWindow(QMainWindow):
             self.steam_banner.setVisible(False)
         elif pgr.mode == MODE_BACKGROUND and pgr.apex_per_game_disabled:
             self.lbl_steam_banner.setText(
-                f"Steam Background Recording is ON for {who}, but Apex Legends is disabled per-game — Apex won't be recorded."
+                f"Steam Background Recording is ON for {who}, but Apex Legends is disabled per-game. Apex will not be recorded."
             )
             self.steam_banner.setVisible(True)
         elif pgr.mode == MODE_MANUAL:
@@ -5139,7 +5136,7 @@ class MainWindow(QMainWindow):
             self.steam_banner.setVisible(True)
         else:
             self.lbl_steam_banner.setText(
-                f"Steam Background Recording is OFF for {who} — Apex Legends matches will not be recorded."
+                f"Steam Background Recording is OFF for {who}. Apex Legends matches will not be recorded."
             )
             self.steam_banner.setVisible(True)
 
@@ -5185,7 +5182,7 @@ class MainWindow(QMainWindow):
             self._update_steam_gate_ui()
             msg = (
                 "Steam is still finishing shutdown and holding localconfig.vdf open.\n\n"
-                "Wait a moment — this will unlock automatically as soon as Steam releases the file."
+                "Wait a moment. This unlocks automatically as soon as Steam releases the file."
                 if state == "file_busy"
                 else "Cannot edit Steam settings while Steam is open.\n\n"
                 "Completely exit Steam (right-click the Steam tray icon -> Exit Steam). "
@@ -5259,7 +5256,7 @@ class MainWindow(QMainWindow):
         color = "#2563eb" if (state_key, self.cfg.theme) == ("scanning", "light") else _STATE_COLORS.get(state_key, "#94a3b8")
         self.status_dot.setStyleSheet(f"color: {color}; font-size: 14px;")
         self.status_label.setText(message)
-        self.tray.setToolTip(f"Apex Clipper — {message}")
+        self.tray.setToolTip(f"Apex Clipper: {message}")
 
     def _on_progress_changed(self, pct: int, detail: str) -> None:
         if pct < 0:

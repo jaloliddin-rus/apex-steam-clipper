@@ -737,7 +737,7 @@ def validate_recordings_folder(path_str: str, app_id: str = APEX_APP_ID) -> Fold
         extra = f" Also found {other_count} recording(s) from other Steam games." if other_count else ""
         return FolderValidationResult(
             status="valid_apex",
-            headline=f"Valid Steam recordings folder — found {apex_count} Apex Legends recording(s).",
+            headline=f"Valid Steam recordings folder: found {apex_count} Apex Legends recording(s).",
             detail=f"Apex Clipper is ready to scan and watch this folder.{extra}",
             apex_sessions=apex_count,
             other_game_sessions=other_count,
@@ -892,13 +892,13 @@ def _enumerate_dxgi_adapters() -> list[tuple[int, str, int]]:
 def detect_video_devices(*, allow_hardware_probe: bool = False) -> list[tuple[str, str]]:
     """Return ordered (device_key, display_label) choices for Windows video decoding."""
     devices: list[tuple[str, str]] = [
-        ("auto", "Auto — Best available GPU (D3D11) with CPU fallback"),
+        ("auto", "Auto: Best available GPU (D3D11) with CPU fallback"),
     ]
     if not allow_hardware_probe:
         devices.extend([
             ("cuda", "NVIDIA CUDA / NVDEC (GeForce GPUs)"),
             ("qsv", "Intel Quick Sync (Intel iGPU / Arc)"),
-            ("cpu", "CPU Only (Software decode — troubleshooting)"),
+            ("cpu", "CPU Only (Software decode, troubleshooting)"),
         ])
         return devices
     dxgi_adapters = _enumerate_dxgi_adapters()
@@ -940,7 +940,7 @@ def detect_video_devices(*, allow_hardware_probe: bool = False) -> list[tuple[st
             ("qsv", "Intel Quick Sync (Intel iGPU / Arc)"),
         ])
 
-    devices.append(("cpu", "CPU Only (Software decode — troubleshooting)"))
+    devices.append(("cpu", "CPU Only (Software decode, troubleshooting)"))
     return devices
 
 
