@@ -63,10 +63,10 @@ Validates your Steam recordings folder automatically (catching common subfolder 
 No Python installation is required for the standalone Windows download.
 
 1. **Download the release ZIP:**
-   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.1.1-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
+   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.2.0-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
 
 2. **Extract the entire ZIP folder:**
-   Right-click `ApexSteamClipper-v0.1.1-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
+   Right-click `ApexSteamClipper-v0.2.0-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
    - **Important:** Do not run `ApexClipper.exe` from inside the ZIP, and always keep the **`_internal`** folder right next to **`ApexClipper.exe`**.
 
 3. **Launch the app:**
@@ -78,7 +78,7 @@ No Python installation is required for the standalone Windows download.
 
 5. **Optional — Verify the download checksum (PowerShell):**
    ```powershell
-   Get-FileHash .\ApexSteamClipper-v0.1.1-win64.zip -Algorithm SHA256
+   Get-FileHash .\ApexSteamClipper-v0.2.0-win64.zip -Algorithm SHA256
    ```
    Compare the printed hash with the value in `SHA256SUMS.txt` from the same GitHub Release.
 
@@ -95,6 +95,18 @@ No Python installation is required for the standalone Windows download.
 
 8. **Play Apex Legends (hands-free):**
    Leave Apex Clipper open (or enable **Start automatically with Windows** in **Settings** so it launches quietly in the Windows system tray near the clock before you play). You never have to press a hotkey or click anything — three minutes after your game closes, Auto-Watch scans your new Apex session automatically, exports your lossless highlight clips, and pops up a Windows notification when they are ready. To start at once, click **Scan now**.
+
+### How to Update
+1. Right-click the Apex Clipper icon in the Windows system tray (near the clock) and choose **Quit**.
+2. Extract the new release ZIP into a clean folder, or replace your old `ApexClipper` folder completely (do not mix old and new `_internal` files).
+3. Launch the new **`ApexClipper.exe`**. Your saved settings (`%APPDATA%\ApexClipper`), scan history, starred clips, and exported `.mp4` clips stay untouched.
+4. If you enabled **Start automatically with Windows** and placed the new version in a different folder, open **Settings**, turn **Start automatically with Windows** off and back on, and click **Save App Settings** so Windows launches the new path.
+
+### How to Uninstall
+1. Open **Settings**, turn off **Start automatically with Windows**, and click **Save App Settings** (this removes the Windows startup entry).
+2. Right-click the tray icon near the clock and choose **Quit**.
+3. Delete the extracted **`ApexClipper`** folder.
+4. Optional: delete `%APPDATA%\ApexClipper` to remove saved app settings, logs, and Steam setting backups. Your exported clips remain in your clips folder unless you delete them yourself.
 
 ---
 
@@ -165,3 +177,5 @@ Additional helper scripts included in the repository:
 ## License
 
 Released under the [MIT License](LICENSE). Provided "as is" for personal, non-commercial local gameplay clipping.
+
+The standalone Windows ZIP also bundles third-party open-source components, including FFmpeg (GNU GPL v3.0) and Qt / PySide6 (GNU LGPL v3.0). Full notices and license texts are included in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) and the [licenses/](licenses/) folder.

@@ -1,0 +1,77 @@
+Third-Party Open-Source Software Notices for Apex Steam Clipper
+================================================================
+
+Apex Steam Clipper v0.2.0
+-------------------------
+License: MIT License (see LICENSE)
+
+The standalone Windows distribution of Apex Steam Clipper bundles the following
+third-party open-source components. Full copies of the GNU GPL v3.0, GNU LGPL
+v3.0, and GNU LGPL v2.1 (GEOS) license texts are included in the licenses/ folder.
+
+FFmpeg (9.0.2-essentials_build-www.gyan.dev)
+--------------------------------------------
+License: GNU General Public License v3.0 or later (see licenses/GPL-3.0.txt)
+Bundled via imageio-ffmpeg as a standalone executable:
+  _internal/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe
+Apex Clipper invokes FFmpeg as an external subprocess. This FFmpeg build is
+configured with --enable-gpl --enable-version3.
+Source code:
+  https://ffmpeg.org/download.html
+  https://www.gyan.dev/ffmpeg/builds/
+
+PySide6 and shiboken6 (6.12.1) / Qt 6
+-------------------------------------
+License: GNU Lesser General Public License v3.0 (see licenses/LGPL-3.0.txt)
+Qt shared libraries remain dynamically linked in _internal/PySide6/ so users
+may replace or relink them.
+Source code:
+  https://download.qt.io/official_releases/qt/
+  https://code.qt.io/cgit/pyside/pyside-setup.git/
+
+Python (3.13.13)
+----------------
+License: Python Software Foundation License v2
+https://docs.python.org/3/license.html
+
+imageio-ffmpeg (0.8.2)
+----------------------
+License: BSD-2-Clause License
+
+NumPy (2.5.5)
+-------------
+License: BSD-3-Clause (with bundled 0BSD, MIT, Zlib, and CC0-1.0 components)
+
+OpenCV (opencv-python-headless 5.1.0.95)
+----------------------------------------
+License: Apache License 2.0
+
+RapidOCR (rapidocr-onnxruntime 1.2.3)
+-------------------------------------
+License: Apache License 2.0
+
+ONNX Runtime (1.32.0)
+---------------------
+License: MIT License
+
+Pillow (13.0.0)
+---------------
+License: MIT-CMU License
+
+Shapely (2.2.0)
+---------------
+License: BSD-3-Clause License (with bundled GEOS library under GNU LGPL v2.1;
+see licenses/LGPL-2.1-GEOS.txt)
+
+pyclipper (1.4.0)
+-----------------
+License: MIT License
+
+PyYAML (6.0.5)
+--------------
+License: MIT License
+
+PyInstaller Bootloader (6.22.3)
+-------------------------------
+License: GNU General Public License v2 or later with a special exception
+permitting distribution of bundled applications built with PyInstaller.

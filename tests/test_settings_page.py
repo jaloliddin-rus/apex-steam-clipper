@@ -18,7 +18,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit
 from PySide6.QtWidgets import QMessageBox, QPushButton, QStyle, QStyleOptionComboBox, QToolButton, QWidget
 
-from apex_clipper import gui, steam_config as sc
+from apex_clipper import __version__, gui, steam_config as sc
 from apex_clipper.cache import CACHE_FILENAME, SessionCache
 from apex_clipper.config import AppConfig, load_config
 from apex_clipper.hardware import HardwareProfile
@@ -1028,6 +1028,11 @@ class NamesAndTextsTests(SettingsPageCase):
         win.cb_allow_hw_detect.click()
         self.assertIn("'Reset to Recommended'", win.lbl_app_hw_summary.text())
         self.assertNotIn("Save", win.lbl_app_hw_summary.text())  # saves the page as it is, and is off without a change
+
+    def test_version_is_visible_in_window_title_and_settings(self) -> None:
+        win = self.window()
+        self.assertIn(f"v{__version__}", win.windowTitle())
+        self.assertIn(f"v{__version__}", win.lbl_app_version.text())
 
 
 if __name__ == "__main__":

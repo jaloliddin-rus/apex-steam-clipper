@@ -18,6 +18,7 @@ from PySide6.QtCore import QLockFile, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog, QSystemTrayIcon
 
+from apex_clipper import __version__
 from apex_clipper.config import (
     apply_hardware_defaults_to_config,
     config_path,
@@ -74,7 +75,8 @@ def _start_instance_server(window: MainWindow) -> QLocalServer:
 def main(argv: list[str] | None = None) -> int:
     log_file = setup_logging()
     logger.info(
-        "Starting ApexClipper (frozen=%s, config=%s, log=%s)",
+        "Starting ApexClipper v%s (frozen=%s, config=%s, log=%s)",
+        __version__,
         getattr(sys, "frozen", False),
         config_path(),
         log_file,
@@ -104,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("ApexClipper")
+    app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
     cfg = load_config()
     app.setStyleSheet(LIGHT_STYLESHEET if cfg.theme == "light" else DARK_STYLESHEET)
@@ -167,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             lines = [
                 "SMOKE TEST OK",
+                f"version={__version__}",
                 f"frozen={getattr(sys, 'frozen', False)}",
                 f"ffmpeg={ffmpeg_exe}",
                 f"ffmpeg_exists={Path(ffmpeg_exe).exists()}",

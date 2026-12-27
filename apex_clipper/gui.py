@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from apex_clipper import __version__
 from apex_clipper.cache import SessionCache, StarredClips
 from apex_clipper.clip_info import recording_label, recording_start
 from apex_clipper.clip_widgets import DARK_RULES, LIGHT_RULES, Clip, ClipItem, ClipList, SeekBar
@@ -1906,7 +1907,7 @@ class MainWindow(QMainWindow):
         self._steam_watch_timer.setInterval(1200)
         self._steam_watch_timer.timeout.connect(self._poll_steam_live_status)
 
-        self.setWindowTitle("Apex Clipper")
+        self.setWindowTitle(f"Apex Clipper v{__version__}")
         screen = QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else None
         if avail is not None:
@@ -2649,6 +2650,11 @@ class MainWindow(QMainWindow):
         sc_lay.addSpacing(14)
         self.steam_card = self._build_steam_recording_card()
         sc_lay.addWidget(self.steam_card)
+        sc_lay.addSpacing(8)
+        self.lbl_app_version = QLabel(f"Apex Clipper v{__version__}")
+        self.lbl_app_version.setObjectName("MutedHint")
+        self.lbl_app_version.setAlignment(Qt.AlignmentFlag.AlignRight)
+        sc_lay.addWidget(self.lbl_app_version)
         sc_lay.addStretch(1)
         scroll.setWidget(scroll_content)
         for field in scroll_content.findChildren(QComboBox) + scroll_content.findChildren(QAbstractSpinBox):

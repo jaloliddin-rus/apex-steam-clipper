@@ -28,6 +28,9 @@ if errorlevel 1 (
     popd
     exit /b 1
 )
+copy /Y "%~dp0LICENSE" "%~dp0dist\ApexClipper\LICENSE" >nul
+copy /Y "%~dp0THIRD_PARTY_LICENSES.txt" "%~dp0dist\ApexClipper\THIRD_PARTY_LICENSES.txt" >nul
+xcopy /E /I /Y "%~dp0licenses" "%~dp0dist\ApexClipper\licenses" >nul
 set "OUT_EXE=%~dp0dist\ApexClipper\ApexClipper.exe"
 setlocal EnableDelayedExpansion
 echo.
