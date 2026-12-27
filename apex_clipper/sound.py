@@ -317,10 +317,13 @@ class SoundWatcher(QObject):
                 # A repair just before came too late if Apex was already open. If Steam did not note that, the silence
                 # tells it, 2 to 3 minutes after the start.
                 since_repair = now - self._repair_tried_at
-                too_late = since_repair < 60.0 and self._apex_was_open or since_repair < 300.0 and silence
+                too_late = since_repair < 180.0 and self._apex_was_open or since_repair < 300.0 and silence
                 wrong = self._state == "bad_now" or too_late or self._clock_is_wrong()
                 self._report("bad_now" if wrong else "ok", now)
             return
+
+        if ended or (self._apex_was_open and not apex_is_open()):
+            self._apex_was_open = False
 
         output, in_use = output_state()
         self._used = self._used or in_use

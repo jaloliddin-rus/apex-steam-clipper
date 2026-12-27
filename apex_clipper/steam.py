@@ -114,19 +114,27 @@ class SteamSession:
 
     @property
     def no_sound(self) -> bool:
-        """True when Steam recorded (almost) only silence."""
+        """True when Steam recorded mostly silence (e.g. game sound dropped, with at most occasional mic audio)."""
         silent = sum(self._is_silent_chunk(num) for num in self.audio_bytes)
-        return silent > 0 and silent >= 0.9 * len(self.audio_bytes)
+        return silent > 0 and silent >= 0.7 * len(self.audio_bytes)
 
     @property
     def silent_tail_sec(self) -> float:
-        """Length of the unbroken silence at the end of the recording so far."""
-        count = 0
-        for num in sorted(self.audio_bytes, reverse=True):
-            if not self._is_silent_chunk(num):
-                break
-            count += 1
-        return count * self.seg_duration
+        """Length of the mostly-silent stretch at the end of the recording (tolerates occasional mic bursts)."""
+        silent = 0
+        loud_run = 0
+        best = 0
+        for total, num in enumerate(sorted(self.audio_bytes, reverse=True), start=1):
+            if self._is_silent_chunk(num):
+                silent += 1
+                loud_run = 0
+                if silent >= 0.7 * total:
+                    best = total
+            else:
+                loud_run += 1
+                if loud_run * self.seg_duration >= 15.0:
+                    break
+        return best * self.seg_duration
 
     def chunk_start_sec(self, idx: int) -> float:
         idx = max(0, min(idx, len(self.video_chunks)))
@@ -1594,9 +1602,125 @@ def probe_duration_sec(mp4_path: Path) -> float:
 
 
 def probe_no_sound(mp4_path: Path) -> bool:
-    """Return True if an exported clip's sound track is only silence (Steam's silent AAC is about 2 kb/s)."""
+    """Return True if an exported clip's sound track is silence or sparse mic-only audio (normal game AAC is ~128 kb/s)."""
     m = _AUDIO_KBPS_RE.search(_ffmpeg_info(mp4_path))
-    return m is not None and int(m.group(1)) < 20
+    return m is not None and int(m.group(1)) < 45
+
+
+def export_share_clip(
+    src_path: Path,
+    output_path: Path,
+    *,
+    max_mb: float = 15.5,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen | None], None] | None = None,
+) -> Path | None:
+    """Convert any MP4 clip to a WhatsApp- and Discord-friendly H.264 MP4 under max_mb (MiB).
+
+    Does not register in _ACTIVE_PROCS so Stop Scan never aborts it; callers pass on_proc to cancel on exit.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    raw_src = Path(src_path)
+    raw_out = Path(output_path)
+    if is_unc_or_device_path(raw_src) or is_unc_or_device_path(raw_out):
+        raise OSError("Network (UNC) or device paths are not supported.")
+    if is_reparse_point(raw_src) or not raw_src.is_file():
+        raise FileNotFoundError(f"Source clip not found or unsafe: {raw_src}")
+    if raw_out.parent.exists() and is_reparse_point(raw_out.parent):
+        raise OSError(f"Refusing to export into a symlink or junction folder: {raw_out.parent}")
+    resolved_src = raw_src.resolve()
+    if is_unc_or_device_path(resolved_src):
+        raise OSError("Network (UNC) or device paths are not supported.")
+
+    created_parent = not raw_out.parent.exists()
+    raw_out.parent.mkdir(parents=True, exist_ok=True)
+    if is_reparse_point(raw_out.parent):
+        raise OSError(f"Refusing to export into a symlink or junction folder: {raw_out.parent}")
+    if raw_out.exists() and is_reparse_point(raw_out):
+        raise OSError(f"Refusing to overwrite symlink or junction: {raw_out}")
+    resolved_out = raw_out.resolve()
+    if is_unc_or_device_path(resolved_out):
+        raise OSError("Network (UNC) or device paths are not supported.")
+
+    dur = probe_duration_sec(resolved_src)
+    if dur <= 0.0:
+        dur = 30.0
+    target_bytes = int(max_mb * 1024 * 1024 * 0.94)
+    total_kbps = int(target_bytes * 8 / max(1.0, dur) / 1000)
+    audio_kbps = 96 if total_kbps < 1800 else 128
+    video_kbps = max(250, min(6000, total_kbps - audio_kbps))
+    max_w, max_h = (1920, 1080) if video_kbps >= 2800 else (1280, 720)
+    vf = f"scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
+
+    cmd = [
+        imageio_ffmpeg.get_ffmpeg_exe(),
+        "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-protocol_whitelist", "file",
+        "-i", str(resolved_src),
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-vf", vf,
+    ]
+    if video_kbps < 1800:
+        cmd += ["-r", "30"]
+    cmd += [
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-profile:v", "high",
+        "-level:v", "4.1",
+        "-b:v", f"{video_kbps}k",
+        "-maxrate", f"{int(video_kbps * 1.15)}k",
+        "-bufsize", f"{int(video_kbps * 2)}k",
+        "-color_range", "tv",
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-c:a", "aac",
+        "-ac", "2",
+        "-ar", "48000",
+        "-b:a", f"{audio_kbps}k",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+    ]
+    part_path = resolved_out.with_name(f".{resolved_out.stem}.{os.getpid()}.{threading.get_ident()}.part")
+    cmd.append(str(part_path))
+
+    proc: subprocess.Popen | None = None
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_BACKGROUND,
+        )
+        if on_proc is not None:
+            on_proc(proc)
+        try:
+            _out, err = proc.communicate(timeout=300)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _out, err = proc.communicate()
+            raise RuntimeError("FFmpeg share conversion timed out after 300s")
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if proc.returncode != 0 or not part_path.exists() or part_path.stat().st_size == 0:
+            raise RuntimeError(f"FFmpeg share conversion failed (rc={proc.returncode}): {(err or '').strip()[:300]}")
+        os.replace(part_path, resolved_out)
+    finally:
+        if on_proc is not None:
+            on_proc(None)
+        part_path.unlink(missing_ok=True)
+        if created_parent and not resolved_out.exists():
+            try:
+                resolved_out.parent.rmdir()
+            except OSError:
+                pass
+    return resolved_out
 
 
 def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) -> Path | None:

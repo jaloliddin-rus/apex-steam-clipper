@@ -762,7 +762,7 @@ class KeyAndMouseTests(PageTestCase):
         page = win.tabs.widget(0)
         policies = {button.text(): button.focusPolicy() for button in page.findChildren(QPushButton)}
         self.assertEqual({text for text, policy in policies.items() if policy & Qt.FocusPolicy.ClickFocus}, set())
-        for text in ("Refresh", "All", "Play", "Mute", "Show in Explorer", "Open in External Player", "Delete Clip"):
+        for text in ("Refresh", "All", "Play", "Mute", "Save for WhatsApp / Discord (H.264)", "Show in Explorer", "Open in External Player", "Delete Clip"):
             self.assertEqual(policies[text], Qt.FocusPolicy.TabFocus, text)
         self.assertEqual(win.seek_slider.focusPolicy(), Qt.FocusPolicy.NoFocus)
 
@@ -1154,6 +1154,47 @@ class TitleAndEmptyPageTests(PageTestCase):
         self.choose(win, "All")
         self.assertFalse(win.empty_panel.isVisible())
         self.assertEqual(win._current_clip, clip)
+
+    def test_share_button_converts_into_shared_folder_and_hides_it(self):
+        win = self.window()
+        self.assertFalse(win.btn_share.isEnabled())
+        clip = self.add("apex_20261221_220611_10m00s_wipe_2knocks.mp4", NEW, length=20)
+        win.refresh_clips()
+        win.resize(820, 500)
+        self.app.processEvents()
+        self.assertEqual(win.width(), 820)
+        self.assertTrue(win.btn_share.isEnabled())
+        self.assertEqual(win.btn_share.focusPolicy(), Qt.FocusPolicy.TabFocus)
+
+        expected = self.clips / "shared" / f"{clip.stem}_h264.mp4"
+
+        def fake_convert(src, dst, **_kwargs):
+            self.assertEqual(Path(src), clip)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(b"mp4-bytes")
+            return dst
+
+        with (
+            patch.object(gui, "export_share_clip", side_effect=fake_convert),
+            patch.object(gui, "_reveal_in_explorer_win32") as reveal,
+        ):
+            win.btn_share.click()
+            end = time.monotonic() + 5
+            while win._sharing and time.monotonic() < end:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.app.processEvents()
+        self.assertFalse(win._sharing)
+        self.assertEqual(win.btn_share.text(), "Save for WhatsApp / Discord (H.264)")
+        self.assertTrue(expected.is_file())
+        reveal.assert_called_once_with(expected)
+        urls = QApplication.clipboard().mimeData().urls()
+        self.assertEqual([Path(u.toLocalFile()) for u in urls], [expected])
+        self.addCleanup(QApplication.clipboard().clear)  # avoids PySide6 offscreen clipboard exit crash
+        self.assertTrue(win.lbl_share_status._full_text.startswith("Ready ("))
+        self.assertFalse(win._is_clip_in_output_tree(expected))
+        win.refresh_clips()
+        self.assertEqual(win.clip_list.count(), 1)
 
 
 if __name__ == "__main__":

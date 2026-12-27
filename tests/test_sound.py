@@ -224,6 +224,21 @@ class SoundWatcherTests(unittest.TestCase):
         self.assertEqual(self.tick(100), "ok")
         self.assertEqual(self.tick(200, playing=True), "ok")
 
+    def test_repair_while_apex_is_open_covers_slow_launch_and_clears_after_game(self) -> None:
+        self.output.error, self.game_open.return_value = WRONG, True
+        self.assertEqual(self.tick(0), "repaired")
+        self.assertEqual(self.tick(100, playing=True), "bad_now")  # Apex took > 60 s to launch
+        self.game_open.return_value = False
+        self.assertEqual(self.tick(150), "ok")
+        self.assertEqual(self.tick(170, playing=True), "ok")  # still < 180 s after repair, but new clean launch
+
+    def test_repair_while_apex_is_open_clears_when_apex_closes_without_recording(self) -> None:
+        self.output.error, self.game_open.return_value = WRONG, True
+        self.assertEqual(self.tick(0), "repaired")
+        self.game_open.return_value = False
+        self.tick(20)  # no new state emitted yet while output is still in use, but _apex_was_open is cleared
+        self.assertEqual(self.tick(40, playing=True), "ok")
+
     def test_quiet_game_is_no_fault_unless_the_time_stamps_are_wrong_too(self) -> None:
         self.tick(0)
         self.tick(10, playing=True)

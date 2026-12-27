@@ -83,8 +83,8 @@ EXPORT_CODEC_H265 = 2
 
 EXPORT_CODEC_OPTIONS: tuple[tuple[int, str], ...] = (
     (EXPORT_CODEC_DEFAULT, "Default (Match recording)"),
-    (EXPORT_CODEC_H264, "H.264 (Widest compatibility)"),
-    (EXPORT_CODEC_H265, "H.265 / HEVC (Smaller files)"),
+    (EXPORT_CODEC_H264, "H.264 (Steam exports only)"),
+    (EXPORT_CODEC_H265, "H.265 / HEVC (Steam exports only)"),
 )
 
 # Key in localconfig.vdf -> field of SteamGameRecordingSettings, for all settings that the player can change in the app

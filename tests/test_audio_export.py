@@ -4,11 +4,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import imageio_ffmpeg
 import numpy as np
 
-from apex_clipper.steam import export_clip, parse_session
+from apex_clipper.steam import SteamSession, _ffmpeg_info, export_clip, export_share_clip, parse_session, probe_no_sound
 
 
 def ffmpeg(*args: str, cwd: Path | None = None) -> bytes:
@@ -77,3 +78,100 @@ class AudioExportTests(unittest.TestCase):
             clip = root / "highlight.mp4"
             self.assertEqual(export_clip(session, 0, 3.0, clip), clip)
             self.assertGreater(peak_during(decode_audio(clip), 0.4), 1000)
+
+
+def _session_with_audio(sizes: list[int], seg_duration: float = 3.0) -> SteamSession:
+    return SteamSession(
+        folder=Path("sess"),
+        session_id="bg_1172470_20261226_154210",
+        app_id="1172470",
+        width=1920,
+        height=1080,
+        seg_duration=seg_duration,
+        video_init=Path("init0"),
+        video_chunks=[(i + 1, Path(f"v{i + 1}")) for i in range(len(sizes))],
+        audio_init=Path("init1"),
+        audio_chunks={i + 1: Path(f"a{i + 1}") for i in range(len(sizes))},
+        audio_bytes={i + 1: sz for i, sz in enumerate(sizes)},
+    )
+
+
+class SoundDetectionTests(unittest.TestCase):
+    def test_no_sound_and_silent_tail_tolerate_mic_bursts(self) -> None:
+        # 88% silent (16 KB) with occasional 1-2 chunk mic bursts (65 KB), like Dec 26
+        mic_only: list[int] = []
+        for i in range(100):
+            mic_only.append(65_000 if i % 9 == 0 else 16_000)
+        sess = _session_with_audio(mic_only)
+        self.assertTrue(sess.no_sound)
+        self.assertGreaterEqual(sess.silent_tail_sec, 120.0)
+
+        # Working game sound: 90% loud, 10% quiet
+        game_ok = [16_000 if i % 10 == 0 else 65_000 for i in range(100)]
+        sess_ok = _session_with_audio(game_ok)
+        self.assertFalse(sess_ok.no_sound)
+        self.assertLess(sess_ok.silent_tail_sec, 15.0)
+
+        # Silent earlier, then 15 s (5 chunks) of continuous sound at the end
+        recovered = [16_000] * 50 + [65_000] * 5
+        self.assertEqual(_session_with_audio(recovered).silent_tail_sec, 0.0)
+
+    def test_probe_no_sound_flags_sparse_mic_only_audio(self) -> None:
+        with patch("apex_clipper.steam._ffmpeg_info", return_value="Audio: aac (LC), 48000 Hz, stereo, fltp, 40 kb/s"):
+            self.assertTrue(probe_no_sound(Path("mic_only.mp4")))
+        with patch("apex_clipper.steam._ffmpeg_info", return_value="Audio: aac (LC), 48000 Hz, stereo, fltp, 45 kb/s"):
+            self.assertFalse(probe_no_sound(Path("boundary.mp4")))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loud = root / "loud.mp4"
+            silent = root / "silent.mp4"
+            generate_recording("-c:v", "libx264", "-pix_fmt", "yuv420p", str(loud))
+            ffmpeg(
+                "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=25:d=4",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-t", "4", "-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", str(silent),
+            )
+            self.assertFalse(probe_no_sound(loud))
+            self.assertTrue(probe_no_sound(silent))
+
+
+class ShareExportTests(unittest.TestCase):
+    def test_export_share_clip_converts_hevc_to_whatsapp_h264(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "hevc_src.mp4"
+            dst = root / "shared" / "hevc_src_h264.mp4"
+            ffmpeg(
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=60:d=4",
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=4",
+                "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
+                "-pix_fmt", "yuvj420p", "-color_range", "pc", "-tag:v", "hev1",
+                "-c:a", "aac", str(src),
+            )
+            out = export_share_clip(src, dst, max_mb=15.5)
+            self.assertEqual(out, dst)
+            self.assertLess(dst.stat().st_size, 16 * 1024 * 1024)
+            info = _ffmpeg_info(dst)
+            self.assertIn("h264 (High)", info)
+            self.assertIn("yuv420p(tv, bt709", info)
+            self.assertIn("aac (LC)", info)
+            data = dst.read_bytes()
+            self.assertLess(data.index(b"moov"), data.index(b"mdat"))
+
+    def test_export_share_clip_handles_video_without_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "video_only.mp4"
+            dst = root / "video_only_h264.mp4"
+            ffmpeg(
+                "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=3",
+                "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
+                "-pix_fmt", "yuv420p", "-an", str(src),
+            )
+            out = export_share_clip(src, dst, max_mb=15.5)
+            self.assertEqual(out, dst)
+            info = _ffmpeg_info(dst)
+            self.assertIn("h264 (High)", info)
+            self.assertIn("yuv420p(tv, bt709", info)
+            self.assertNotIn("Audio:", info)
