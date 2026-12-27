@@ -12,12 +12,11 @@ import os
 from pathlib import Path
 import queue
 import re
-import subprocess
 import sys
 import threading
 import time
 
-from PySide6.QtCore import QEvent, QEventLoop, QFile, QMimeData, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QFile, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QFontMetrics, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -86,7 +85,6 @@ from apex_clipper.steam import (
     SteamSession,
     detect_video_devices,
     discover_sessions_in_path,
-    export_share_clip,
     extract_thumbnail,
     probe_duration_sec,
     probe_no_sound,
@@ -97,7 +95,6 @@ from apex_clipper.steam_config import (
     AUDIO_GAME_ONLY,
     AUDIO_OPTIONS,
     EXPORT_CODEC_DEFAULT,
-    EXPORT_CODEC_OPTIONS,
     MAX_FPS_OPTIONS,
     MIN_BACKGROUND_MINUTES,
     MODE_BACKGROUND,
@@ -1253,12 +1250,12 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "steam_codec": (
         "Recording Codec (H.264 / H.265)",
-        "Video format Steam records in — Apex Clipper's fast clips use this same format.",
-        "Apex Clipper copies Steam's recording straight into each MP4 without re-encoding, so your clips use the same format Steam records in:\n\n"
-        "- H.265 / HEVC: Sharper picture at the same file size (requires GPU Hardware Encoding), but WhatsApp and some players do not support it.\n"
-        "- H.264: Works almost everywhere (WhatsApp, Discord, phones, and browsers).\n\n"
-        "The disk space depends on quality, height and length, not on the codec.\n\n"
-        "To share an existing H.265 clip on WhatsApp or Discord, use the H.264 share button on the Clips page.",
+        "Video format Steam records in. Apex Clipper always exports compatible H.264 clips.",
+        "- H.264: Recommended. Apex Clipper copies your clips straight out in under a second with zero re-encoding, "
+        "at full original quality, ready for WhatsApp, Discord, phones, and browsers.\n"
+        "- H.265 / HEVC: Slightly sharper Steam recording (requires GPU Hardware Encoding). Apex Clipper automatically "
+        "converts H.265 clips to full-resolution, full-framerate H.264 on export so they still play everywhere.\n\n"
+        "The disk space depends on quality, height and length, not on the codec.",
     ),
     "steam_audio": (
         "Steam Audio Source",
@@ -1275,16 +1272,6 @@ SETTING_INFO: dict[str, tuple[str, str, str]] = {
         "- Record Microphone: Captures your mic audio in recordings.\n"
         "- Force Mono: Mixes mic input to mono (useful if your mic only records on the left channel).\n"
         "- Auto Gain Control: Automatically levels loud/quiet microphone volume.",
-    ),
-    "steam_export_codec": (
-        "Steam Viewer Export Codec (Steam Only)",
-        "Used only when exporting inside Steam's own viewer — does not affect Apex Clipper.",
-        "Controls the codec Steam uses when you manually export a clip inside Steam's viewer:\n\n"
-        "- Default: Matches your recording format.\n"
-        "- H.264: Used only by Steam's manual export.\n"
-        "- H.265 / HEVC: Used only by Steam's manual export.\n\n"
-        "Apex Clipper does not use this setting. To get H.264 clips in Apex Clipper, change Recording Codec above "
-        "or use the H.264 share button on the Clips page.",
     ),
     "allow_hardware_detection": (
         "Local Hardware Auto-Tuning & Privacy",
@@ -1840,7 +1827,6 @@ class SoundDialog(QDialog):
 
 class MainWindow(QMainWindow):
     _thumb_ready = Signal(int, str, str, float, bool)  # (epoch, mp4_path, thumb_path, duration_sec, no_sound)
-    _share_finished = Signal(str, str, str)  # (src_path, dst_path, error_msg)
 
     def __init__(self, cfg: AppConfig, *, start_worker: bool = True, defer_initial_load: bool = False) -> None:
         super().__init__()
@@ -1848,11 +1834,6 @@ class MainWindow(QMainWindow):
         self._quitting = False
         self._shutdown_done = False
         self._deleting_clip = False
-        self._sharing = False
-        self._share_thread: threading.Thread | None = None
-        self._share_proc: subprocess.Popen | None = None
-        self._share_lock = threading.Lock()
-        self._share_cancel = threading.Event()
         self._initial_ui_loaded = not defer_initial_load
         self._is_scanning = False
         self._scan_pending = False
@@ -1931,7 +1912,6 @@ class MainWindow(QMainWindow):
         self._setup_shortcuts()
 
         self._thumb_ready.connect(self._on_thumb_ready)
-        self._share_finished.connect(self._on_share_finished)
 
         self.worker = WatcherWorker(self.cfg, self)
         self.worker.status_changed.connect(self._on_status_changed)
@@ -2215,22 +2195,6 @@ class MainWindow(QMainWindow):
         ctrl.addWidget(self.btn_mute)
         ctrl.addWidget(self.vol_slider)
         r_lay.addLayout(ctrl)
-
-        # Share bar (WhatsApp / Discord H.264 copy)
-        share_row = QHBoxLayout()
-        share_row.setSpacing(10)
-        self.btn_share = QPushButton("Save for WhatsApp / Discord (H.264)")
-        self.btn_share.setToolTip(
-            "Convert this clip to a WhatsApp- and Discord-friendly H.264 MP4 (under 16 MB), "
-            "copy it to the clipboard, and show it in Explorer."
-        )
-        self.btn_share.clicked.connect(self._share_current_clip)
-        self.lbl_share_status = ElidingLabel("")
-        self.lbl_share_status.setObjectName("MutedHint")
-        self.lbl_share_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        share_row.addWidget(self.btn_share)
-        share_row.addWidget(self.lbl_share_status, 1)
-        r_lay.addLayout(share_row)
 
         # File actions bar
         actions = QHBoxLayout()
@@ -2832,8 +2796,8 @@ class MainWindow(QMainWindow):
         )
 
         self.cmb_steam_codec = QComboBox()
-        self.cmb_steam_codec.addItem("H.265 / HEVC (Sharper — GPU only, not for WhatsApp)", "h265")
-        self.cmb_steam_codec.addItem("H.264 (Works on WhatsApp, phones, Discord)", "h264")
+        self.cmb_steam_codec.addItem("H.264 (Recommended — instant clip export)", "h264")
+        self.cmb_steam_codec.addItem("H.265 / HEVC (GPU only — converts on export)", "h265")
         self.cmb_steam_codec.setMaximumWidth(400)
         sadv_form.addRow(
             self._aligned_label("Recording Codec:", sadv_label_w),
@@ -2852,15 +2816,6 @@ class MainWindow(QMainWindow):
         sadv_form.addRow(
             self._aligned_label("Microphone:", sadv_label_w),
             self._with_info(mic_row, "steam_mic"),
-        )
-
-        self.cmb_steam_export_codec = QComboBox()
-        for ec_val, ec_label in EXPORT_CODEC_OPTIONS:
-            self.cmb_steam_export_codec.addItem(ec_label, ec_val)
-        self.cmb_steam_export_codec.setMaximumWidth(320)
-        sadv_form.addRow(
-            self._aligned_label("Steam Viewer Export:", sadv_label_w),
-            self._with_info(self.cmb_steam_export_codec, "steam_export_codec"),
         )
 
         srec_row = QHBoxLayout()
@@ -2901,7 +2856,6 @@ class MainWindow(QMainWindow):
             self.cb_steam_mic,
             self.cb_steam_mic_mono,
             self.cb_steam_mic_agc,
-            self.cmb_steam_export_codec,
             self.ed_steam_rec_dir,
             self.cb_steam_reenable_apex,
         ):
@@ -3270,14 +3224,6 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_done = True
         self._quitting = True
-        self._share_cancel.set()
-        with self._share_lock:
-            share_proc = self._share_proc
-        if share_proc is not None and share_proc.poll() is None:
-            try:
-                share_proc.terminate()
-            except OSError:
-                pass
         if self._volume_save_timer.isActive():
             self._volume_save_timer.stop()
             self._save_player_volume()
@@ -3290,9 +3236,8 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._shutdown_worker()
-        for thr in (self._thumb_thread, self._share_thread):
-            if thr is not None and thr.is_alive():
-                thr.join(timeout=2.0)
+        if self._thumb_thread is not None and self._thumb_thread.is_alive():
+            self._thumb_thread.join(timeout=2.0)
         if self._instance_server is not None:
             try:
                 self._instance_server.close()
@@ -4052,7 +3997,6 @@ class MainWindow(QMainWindow):
         has_clip = self._current_clip is not None
         for w in (self.btn_play, self.seek_slider, self.btn_reveal, self.btn_external, self.btn_delete):
             w.setEnabled(has_clip)
-        self.btn_share.setEnabled(has_clip and not self._sharing)
         self._update_player_keys()
 
     def _enqueue_thumbs(self, pairs: list[tuple[Path, Path, float | None]]) -> None:
@@ -4195,8 +4139,6 @@ class MainWindow(QMainWindow):
             return
         same = self._current_clip == p
         self._current_clip = p
-        if not self._sharing:
-            self.lbl_share_status.setText("")
         self._show_clip_details()
         if not (self._suppress_autoplay and same):
             self._release_player()  # An open clip cannot be replaced by a scan, so it is only opened when it is needed.
@@ -4212,8 +4154,6 @@ class MainWindow(QMainWindow):
 
     def _show_no_clip(self) -> None:
         self._current_clip = None
-        if not self._sharing:
-            self.lbl_share_status.setText("")
         self._release_player()
         self._sync_player_view()
         self.now_playing_label.setText("No clip selected")
@@ -4358,99 +4298,6 @@ class MainWindow(QMainWindow):
             os.startfile(str(resolved), "open")
         except OSError as exc:
             QMessageBox.warning(self, "Open Clip Failed", f"Could not open clip in external player:\n{exc}")
-
-    def _set_share_proc(self, proc: subprocess.Popen | None) -> None:
-        with self._share_lock:
-            self._share_proc = proc
-        if proc is not None and (self._quitting or self._share_cancel.is_set()) and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-
-    def _share_current_clip(self) -> None:
-        if self._sharing:
-            return
-        target = self._current_clip
-        if not target or not target.exists() or not self._is_clip_in_output_tree(target):
-            return
-        out_root = Path(self.cfg.output_dir)
-        shared_dir = out_root / "shared"
-        if (
-            is_unc_or_device_path(out_root)
-            or is_unc_or_device_path(shared_dir)
-            or is_reparse_point(out_root)
-            or (shared_dir.exists() and is_reparse_point(shared_dir))
-        ):
-            QMessageBox.warning(self, "Share Export Refused", "The clips folder or its shared subfolder is not safe to write into.")
-            return
-        dst = shared_dir / f"{target.stem}_h264.mp4"
-        self._sharing = True
-        self._share_cancel.clear()
-        self.btn_share.setText("Converting...")
-        self.lbl_share_status.setText("Converting to H.264 (under 16 MB)...")
-        self._update_clip_actions_enabled()
-
-        def _run() -> None:
-            try:
-                out = export_share_clip(
-                    target,
-                    dst,
-                    max_mb=15.5,
-                    cancel_event=self._share_cancel,
-                    on_proc=self._set_share_proc,
-                )
-            except Exception as exc:
-                if not self._quitting and not self._share_cancel.is_set():
-                    self._share_finished.emit(str(target), "", str(exc))
-                return
-            if out is not None and not self._quitting and not self._share_cancel.is_set():
-                self._share_finished.emit(str(target), str(out), "")
-
-        self._share_thread = threading.Thread(target=_run, name="share-export", daemon=True)
-        self._share_thread.start()
-
-    def _on_share_finished(self, _src_str: str, dst_str: str, err: str) -> None:
-        self._sharing = False
-        self.btn_share.setText("Save for WhatsApp / Discord (H.264)")
-        self._update_clip_actions_enabled()
-        if self._quitting:
-            return
-        if err:
-            self.lbl_share_status.setText("")
-            QMessageBox.warning(self, "Share Export Failed", f"Could not create H.264 copy:\n\n{err}")
-            return
-        dst = Path(dst_str)
-        try:
-            size_mb = dst.stat().st_size / (1024 * 1024)
-        except OSError:
-            size_mb = 0.0
-        copied = False
-        try:
-            mime = QMimeData()
-            mime.setUrls([QUrl.fromLocalFile(str(dst))])
-            cb = QApplication.clipboard()
-            if cb is not None:
-                cb.setMimeData(mime)
-                copied = True
-        except Exception as exc:
-            logger.warning("Could not copy shared clip to clipboard: %s", exc)
-        revealed = False
-        try:
-            if not is_unc_or_device_path(dst) and dst.is_file():
-                _reveal_in_explorer_win32(dst)
-                revealed = True
-        except OSError as exc:
-            logger.warning("Could not reveal shared clip in Explorer: %s", exc)
-        if copied and revealed:
-            where = "copied to clipboard & shown in Explorer"
-        elif copied:
-            where = "copied to clipboard"
-        elif revealed:
-            where = "shown in Explorer"
-        else:
-            where = f"saved to {dst.name}"
-        self.lbl_share_status.setText(f"Ready ({size_mb:.1f} MB) — {where}")
 
     def _delete_current_clip(self) -> None:
         if self._deleting_clip:
@@ -4829,7 +4676,7 @@ class MainWindow(QMainWindow):
             record_mic=self.cb_steam_mic.isChecked(),
             force_mic_mono=self.cb_steam_mic_mono.isChecked(),
             mic_agc=self.cb_steam_mic_agc.isChecked(),
-            export_codec=int(self.cmb_steam_export_codec.currentData() or EXPORT_CODEC_DEFAULT),
+            export_codec=self._steam_file.export_codec if self._steam_file is not None else EXPORT_CODEC_DEFAULT,
         )
         box = self.cb_steam_reenable_apex
         return settings, box.isEnabled() and box.isChecked()
@@ -4901,7 +4748,6 @@ class MainWindow(QMainWindow):
             self.cb_steam_mic,
             self.cb_steam_mic_mono,
             self.cb_steam_mic_agc,
-            self.cmb_steam_export_codec,
             self.ed_steam_rec_dir,
             self.cb_sync_clipper_dir,
             self.cb_steam_reenable_apex,
@@ -4929,7 +4775,6 @@ class MainWindow(QMainWindow):
             self.cmb_steam_fps,
             self.cmb_steam_audio,
             self.cb_steam_mic,
-            self.cmb_steam_export_codec,
             self.ed_steam_rec_dir,
             self.cb_sync_clipper_dir,
             self.cb_steam_reenable_apex,
@@ -5007,7 +4852,6 @@ class MainWindow(QMainWindow):
             self.cb_steam_mic,
             self.cb_steam_mic_mono,
             self.cb_steam_mic_agc,
-            self.cmb_steam_export_codec,
             self.ed_steam_rec_dir,
             self.cb_steam_reenable_apex,
         )
@@ -5050,9 +4894,6 @@ class MainWindow(QMainWindow):
             self.cb_steam_mic_mono.setChecked(bool(gr.force_mic_mono))
             self.cb_steam_mic_agc.setChecked(bool(gr.mic_agc))
 
-            ec_idx = self.cmb_steam_export_codec.findData(gr.export_codec)
-            self.cmb_steam_export_codec.setCurrentIndex(ec_idx if ec_idx >= 0 else 0)
-
             self.ed_steam_rec_dir.setPlaceholderText(f"Steam default ({acc.default_recordings_dir})")
             self.ed_steam_rec_dir.setText(gr.background_record_path)
 
@@ -5089,9 +4930,8 @@ class MainWindow(QMainWindow):
         existing: SteamGameRecordingSettings | None = None
         try:
             existing = read_game_recording_settings(acc.localconfig_path)
-            # Keep the sound source and clip codec the user already picked in the form
+            # Keep the sound source the user already picked in the form
             existing.audio_option = int(self.cmb_steam_audio.currentData() or AUDIO_GAME_ONLY)
-            existing.export_codec = int(self.cmb_steam_export_codec.currentData() or EXPORT_CODEC_DEFAULT)
         except Exception:
             existing = None
 

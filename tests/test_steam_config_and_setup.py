@@ -583,7 +583,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         st_high, _ = sc.recommend_steam_recording_settings(high_pc)
         self.assertEqual(st_high.mode, sc.MODE_BACKGROUND)
         self.assertTrue(st_high.hardware_encode)
-        self.assertTrue(st_high.enable_h265)
+        self.assertFalse(st_high.enable_h265)
         self.assertEqual(st_high.video_max_height, 1440)
         self.assertEqual(st_high.video_bitrate, "preset_default")
         self.assertEqual(st_high.max_fps, 60)
@@ -608,7 +608,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
         self.assertEqual(app_mid["decode_device"], "d3d11va:1")
         self.assertEqual(app_mid["resolved_workers"], 4)
         st_mid, _ = sc.recommend_steam_recording_settings(mid_laptop)
-        self.assertTrue(st_mid.enable_h265)
+        self.assertFalse(st_mid.enable_h265)
         self.assertEqual(st_mid.video_max_height, 0)  # Native 1080p
         self.assertEqual(st_mid.video_bitrate, "preset_medium")
         self.assertEqual(st_mid.max_fps, 60)
@@ -729,7 +729,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 win.cmb_steam_mode.setCurrentIndex(win.cmb_steam_mode.findData(sc.MODE_MANUAL))
                 self.assertEqual(win.lbl_steam_cost.text(), "")
 
-                win.cmb_steam_export_codec.setCurrentIndex(win.cmb_steam_export_codec.findData(sc.EXPORT_CODEC_H264))
+                self.assertFalse(hasattr(win, "cmb_steam_export_codec"))
                 win.cmb_steam_audio.setCurrentIndex(win.cmb_steam_audio.findData(sc.AUDIO_SELECT_APPS))
                 win.btn_steam_recommend.click()
                 self.assertEqual(win.cmb_steam_audio.currentData(), sc.AUDIO_SELECT_APPS)
@@ -738,7 +738,7 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 self.assertEqual(win.sp_steam_minutes.value(), 480)
                 self.assertEqual(win.lbl_steam_cost.text(), "about 80 GB")
                 self.assertEqual(win.cmb_steam_audio.currentData(), sc.AUDIO_ALL_SYSTEM)
-                self.assertEqual(win.cmb_steam_export_codec.currentData(), sc.EXPORT_CODEC_H264)
+                self.assertEqual(win.cmb_steam_codec.currentData(), "h264")
                 self.assertIn("Discord and music", win.lbl_steam_feedback.text())
 
                 lc.write_text(lc.read_text(encoding="utf-8").replace('"Audio_Mic"', '"Recording_Audio_Option"\t\t"1"\n\t\t"Audio_Mic"'), encoding="utf-8")
@@ -783,7 +783,13 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 rec_dir = tmp_path / "CustomRec"
                 rec_dir.mkdir()
                 lc = tmp_path / "localconfig.vdf"
-                lc.write_text(SAMPLE_LOCALCONFIG_NO_GR, encoding="utf-8")
+                lc.write_text(
+                    SAMPLE_LOCALCONFIG_NO_GR.replace(
+                        '\t"apps"\n',
+                        '\t"GameRecording"\n\t{\n\t\t"ExportCodec"\t\t"1"\n\t}\n\t"apps"\n',
+                    ),
+                    encoding="utf-8",
+                )
                 bdir = tmp_path / "backups"
 
                 acc = sc.SteamAccount(
@@ -831,7 +837,6 @@ class FirstRunAndSteamConfigTests(unittest.TestCase):
                 win.cb_steam_mic.setChecked(True)
                 win.cb_steam_mic_mono.setChecked(True)
                 win.cb_steam_mic_agc.setChecked(False)
-                win.cmb_steam_export_codec.setCurrentIndex(win.cmb_steam_export_codec.findData(sc.EXPORT_CODEC_H264))
                 win.ed_steam_rec_dir.setText(str(rec_dir))
                 self.assertTrue(win._steam_form_dirty)
 

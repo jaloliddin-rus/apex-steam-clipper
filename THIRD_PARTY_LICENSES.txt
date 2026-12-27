@@ -1,7 +1,7 @@
 Third-Party Open-Source Software Notices for Apex Steam Clipper
 ================================================================
 
-Apex Steam Clipper v0.2.0
+Apex Steam Clipper v0.2.1
 -------------------------
 License: MIT License (see LICENSE)
 

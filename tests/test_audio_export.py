@@ -9,7 +9,7 @@ from unittest.mock import patch
 import imageio_ffmpeg
 import numpy as np
 
-from apex_clipper.steam import SteamSession, _ffmpeg_info, export_clip, export_share_clip, parse_session, probe_no_sound
+from apex_clipper.steam import SteamSession, _ffmpeg_info, _is_hevc_video, export_clip, parse_session, probe_duration_sec, probe_no_sound
 
 
 def ffmpeg(*args: str, cwd: Path | None = None) -> bytes:
@@ -136,42 +136,67 @@ class SoundDetectionTests(unittest.TestCase):
             self.assertTrue(probe_no_sound(silent))
 
 
-class ShareExportTests(unittest.TestCase):
-    def test_export_share_clip_converts_hevc_to_whatsapp_h264(self) -> None:
+class CompatibleExportTests(unittest.TestCase):
+    def test_export_clip_converts_hevc_session_to_full_quality_h264(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            src = root / "hevc_src.mp4"
-            dst = root / "shared" / "hevc_src_h264.mp4"
             ffmpeg(
-                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=60:d=4",
-                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=4",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=60:d=6",
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=6",
+                "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
+                "-bf", "0", "-g", "120",
                 "-pix_fmt", "yuvj420p", "-color_range", "pc", "-tag:v", "hev1",
-                "-c:a", "aac", str(src),
+                "-c:a", "aac", "-f", "dash", "-seg_duration", "2",
+                (root / "session.mpd").as_posix(),
+                cwd=root,
             )
-            out = export_share_clip(src, dst, max_mb=15.5)
-            self.assertEqual(out, dst)
-            self.assertLess(dst.stat().st_size, 16 * 1024 * 1024)
-            info = _ffmpeg_info(dst)
+            session = parse_session(root)
+            self.assertIsNotNone(session)
+            self.assertTrue(_is_hevc_video(session.video_codec, session.video_init.read_bytes()))
+            clip = root / "highlight.mp4"
+            self.assertEqual(export_clip(session, 0.0, 6.0, clip), clip)
+            info = _ffmpeg_info(clip)
             self.assertIn("h264 (High)", info)
             self.assertIn("yuv420p(tv, bt709", info)
+            self.assertIn("320x180", info)
+            self.assertIn("60 fps", info)
             self.assertIn("aac (LC)", info)
-            data = dst.read_bytes()
+            self.assertAlmostEqual(probe_duration_sec(clip), 6.0, delta=0.5)
+            data = clip.read_bytes()
             self.assertLess(data.index(b"moov"), data.index(b"mdat"))
 
-    def test_export_share_clip_handles_video_without_audio(self) -> None:
+    def test_export_clip_hevc_missing_audio_fragment_keeps_later_audio(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            src = root / "video_only.mp4"
-            dst = root / "video_only_h264.mp4"
             ffmpeg(
-                "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=3",
+                "-f", "lavfi", "-i", "color=c=red:s=320x180:r=25:d=6",
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=6",
+                "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
-                "-pix_fmt", "yuv420p", "-an", str(src),
+                "-bf", "0", "-g", "50",
+                "-pix_fmt", "yuv420p", "-tag:v", "hev1",
+                "-c:a", "aac", "-f", "dash", "-seg_duration", "2",
+                (root / "session.mpd").as_posix(),
+                cwd=root,
             )
-            out = export_share_clip(src, dst, max_mb=15.5)
-            self.assertEqual(out, dst)
-            info = _ffmpeg_info(dst)
+            (root / "chunk-stream1-00002.m4s").unlink()
+            session = parse_session(root)
+            self.assertIsNotNone(session)
+            clip = root / "highlight.mp4"
+            self.assertEqual(export_clip(session, 0.0, 6.0, clip), clip)
+            info = _ffmpeg_info(clip)
             self.assertIn("h264 (High)", info)
             self.assertIn("yuv420p(tv, bt709", info)
-            self.assertNotIn("Audio:", info)
+            samples = decode_audio(clip)
+            self.assertGreater(peak_during(samples, 0.4), 1000)
+            self.assertEqual(peak_during(samples, 2.4), 0)
+            self.assertGreater(peak_during(samples, 4.4), 1000)
+
+    def test_is_hevc_video_detects_hevc_and_keeps_h264_lossless(self) -> None:
+        self.assertFalse(_is_hevc_video("avc1.64002a", b""))
+        self.assertFalse(_is_hevc_video("avc3.64002a", b""))
+        self.assertTrue(_is_hevc_video("hev1.2.4.L123.B0", b""))
+        self.assertTrue(_is_hevc_video("hvc1.1.6.L120.90", b""))
+        self.assertTrue(_is_hevc_video("", b"....hvcC...."))
+        self.assertFalse(_is_hevc_video("", b"....avcC...."))

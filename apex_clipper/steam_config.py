@@ -236,8 +236,8 @@ def recommend_steam_recording_settings(
     free_gb = hw.free_disk_gb
 
     hw_encode = hw.has_hardware_encoder
-    # Use H.265/HEVC on modern discrete or >=2 GB VRAM GPUs with hardware encoders; H.264 on entry/CPU systems
-    use_h265 = hw_encode and (tier in ("high", "mid") or hw.gpu_vram_mb >= 2048)
+    # Recommend H.264 so Steam recordings copy losslessly to universal MP4s with zero re-encoding
+    use_h265 = False
 
     # Max height based on physical screen short edge AND GPU capability (handles portrait monitors cleanly)
     scr_h = (

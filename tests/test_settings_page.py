@@ -456,7 +456,7 @@ class SteamSettingsTests(SettingsPageCase):
         for name in (
             "cmb_steam_mode", "sp_steam_minutes", "cmb_steam_audio", "cmb_steam_quality", "cmb_steam_height", "cmb_steam_fps",
             "cb_steam_hw_encode", "cmb_steam_codec", "cb_steam_mic", "cb_steam_mic_mono", "cb_steam_mic_agc",
-            "cmb_steam_export_codec", "ed_steam_rec_dir",
+            "ed_steam_rec_dir",
         ):
             with self.subTest(name):
                 back = change(getattr(win, name))
@@ -1033,6 +1033,7 @@ class NamesAndTextsTests(SettingsPageCase):
         win = self.window()
         self.assertIn(f"v{__version__}", win.windowTitle())
         self.assertIn(f"v{__version__}", win.lbl_app_version.text())
+        self.assertFalse(hasattr(win, "cmb_steam_export_codec"))
 
 
 if __name__ == "__main__":

@@ -21,14 +21,14 @@ https://github.com/user-attachments/assets/fc33b7e6-f4ac-4337-9b9d-0adde30d9db9
 - **100% Local & Offline:** Zero accounts, zero analytics, zero crash-upload telemetry, ONNX Runtime telemetry explicitly disabled, and zero outbound network connections.
 - **No Scanning While Steam Records a Game:** Auto-Watch waits until *no* game has been recorded for **3 minutes (180 seconds)** before it scans. If Steam starts recording a game during a scan, the scan stops within about 10 seconds, and Auto-Watch goes on after the game. A game that Steam does not record is not noticed: turn Auto-Watch off while you play it. While a game is recorded, the app only looks at the names, dates and sizes of Steam's recording files, at the small text file that describes the running recording, and at Windows' sound output. Steam's own recording can cost a few FPS; **GPU Hardware Encoding** keeps that small.
 - **Zero Anti-Cheat Risk:** Never touches Apex Legends (`r5apex.exe`), its memory, hooks, overlays, or your display. It only uses Steam's saved recording files and, for the sound check, Windows' own sound output.
-- **Lossless MP4 Highlight Clips:** Detects your **Knocks**, **Re-Knocks**, **Eliminations**, **Squad Wipes**, and **Assists** (knocks you see while spectating a teammate are left out) and copies the matching video and audio streams directly into clean `.mp4` files with no re-encoding quality loss.
+- **Compatible Full-Quality H.264 Highlight Clips:** Detects your **Knocks**, **Re-Knocks**, **Eliminations**, **Squad Wipes**, and **Assists** (knocks you see while spectating a teammate are left out). If Steam records in **H.264**, clips are copied directly with zero re-encoding. If Steam records in **H.265 / HEVC**, clips are automatically converted to full-resolution, full-framerate **H.264** (`yuv420p`, original AAC audio) so they play on WhatsApp, Discord, phones, and browsers without sacrificing quality.
 - **Smart No-Overlap Fight Merging:** Consecutive knocks, eliminations, wipes, and assists within **25 seconds** (or whose clip windows overlap) merge automatically into one continuous clip (default: **15s before** the first event to **8s after** the last).
 - **Saves As It Goes:** Finished fights are saved about every 10 minutes of footage during a scan. If you start a new game in the middle, those clips are kept and the rest is scanned later.
 - **Sound Check Before You Play:** Windows can give the sound of some USB headphones a wrong time. Steam then records silence although you hear the game. Apex Clipper looks for this between games and repairs it by itself. The button at the top shows **Sound OK** or **No sound**. **Check sound** means that Steam records game audio only, and that can miss Apex: choose **All system audio**. **Sound: ?** means that nothing could be checked yet. If the repair fails, you get an alarm and a window with the steps. Three beeps during a game mean that Steam records it without sound. You also get a Windows notification then, but no window opens while Steam is recording.
 - **Problem Warnings:** While Auto-Watch is on, it also tells you when Steam has recorded 2 minutes of silence, and when Steam deleted footage before it could be scanned.
 - **Scan History:** Remembers what was scanned, so nothing is scanned twice unless you tick **Scan again** or click **Forget scan history**. If a repeated scan saves a fight again under another name, the older clip goes to the Recycle Bin as soon as everything that happens in it is in the new clips. Its star is kept. An older clip stays if the new scan did not recognize everything in it again, if Steam has deleted the start of the fight, if it is open in a player, or if you renamed the file.
 - **Opt-In Local Hardware Auto-Tuning:** Off by default. If you allow it, the app checks your GPU, CPU threads, RAM, display, and free disk space **in memory only** (never saved to files or sent anywhere) to suggest optimal decode and Steam recording defaults.
-- **Clips Page with Player:** Every clip is a card with a picture, its length, a title such as *Squad wipe + 2 knocks*, and the time you played it. Sort by **Newest**, **Best** (squad wipe 4 points, knock 3, elimination and assist 1) or **Longest**. Show only wipes, clips with 2 or more knocks, or your starred clips. Marks on the seek bar show where each knock, elimination, wipe (gold diamond) and assist happens. Plays H.264 and H.265/HEVC: click or drag the seek bar, `Space` to play or pause, `Left`/`Right` to jump 5 seconds, `Delete` to move the clip to the Recycle Bin. Use **Save for WhatsApp / Discord (H.264)** to save a compatible H.264 copy under 16 MB, copy the file to your clipboard, and open it in Explorer.
+- **Clips Page with Player:** Every clip is a card with a picture, its length, a title such as *Squad wipe + 2 knocks*, and the time you played it. Sort by **Newest**, **Best** (squad wipe 4 points, knock 3, elimination and assist 1) or **Longest**. Show only wipes, clips with 2 or more knocks, or your starred clips. Marks on the seek bar show where each knock, elimination, wipe (gold diamond) and assist happens. Plays H.264 and H.265/HEVC: click or drag the seek bar, `Space` to play or pause, `Left`/`Right` to jump 5 seconds, `Delete` to move the clip to the Recycle Bin.
 - **Light & Dark Themes:** Switch themes anytime from the header bar; your preference is saved automatically.
 - **Safe Steam Game Recording Controls:** View and configure Steam's recording mode, length, quality, resolution, FPS, GPU hardware encoding, **H.265 / H.264** codec, audio source, microphone, and folder right inside the app. Edits stay strictly locked until Steam completely exits and releases `localconfig.vdf`. Only the values you changed are written, and an automatic timestamped backup of these settings (up to 10 per account) is saved before every write.
 
@@ -63,10 +63,10 @@ Validates your Steam recordings folder automatically (catching common subfolder 
 No Python installation is required for the standalone Windows download.
 
 1. **Download the release ZIP:**
-   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.2.0-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
+   Open the **Releases** page on the right side of this GitHub repository and download **`ApexSteamClipper-v0.2.1-win64.zip`** (and optionally **`SHA256SUMS.txt`**).
 
 2. **Extract the entire ZIP folder:**
-   Right-click `ApexSteamClipper-v0.2.0-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
+   Right-click `ApexSteamClipper-v0.2.1-win64.zip` and choose **Extract All...** to a normal folder (for example, `C:\Apps\ApexClipper`).
    - **Important:** Do not run `ApexClipper.exe` from inside the ZIP, and always keep the **`_internal`** folder right next to **`ApexClipper.exe`**.
 
 3. **Launch the app:**
@@ -78,14 +78,14 @@ No Python installation is required for the standalone Windows download.
 
 5. **Optional — Verify the download checksum (PowerShell):**
    ```powershell
-   Get-FileHash .\ApexSteamClipper-v0.2.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\ApexSteamClipper-v0.2.1-win64.zip -Algorithm SHA256
    ```
    Compare the printed hash with the value in `SHA256SUMS.txt` from the same GitHub Release.
 
 6. **Set up Steam Game Recording for Apex Legends:**
    - Open **Steam → Settings → Game Recording** (or use the **Steam Game Recording** card in Apex Clipper's **Settings** tab while Steam is closed).
-   - Set Recording Mode to **Record in Background** (recommended: long enough for a whole evening, for example **480 min**, which takes about 33 GB at Medium 1080p or 80 GB at High 1440p, **60 fps**, **GPU Hardware Encoding** on, **H.265 / HEVC** for a sharper picture).
-   - **H.265 vs. H.264:** Apex Clipper copies Steam's recording directly without re-encoding, so your fast clips use the same **Recording Codec** Steam records in (**Steam Viewer Export** only affects manual exports inside Steam). Use **H.265 / HEVC** for a sharper picture, or **H.264** if you want clips ready for WhatsApp, phones, and Discord without converting. You can also convert any existing clip on the **Clips** tab with **Save for WhatsApp / Discord (H.264)**.
+   - Set Recording Mode to **Record in Background** (recommended: long enough for a whole evening, for example **480 min**, which takes about 33 GB at Medium 1080p or 80 GB at High 1440p, **60 fps**, **GPU Hardware Encoding** on, **H.264** for instant zero-re-encode clip exports).
+   - **H.265 vs. H.264:** **H.264** is recommended because Apex Clipper copies clips straight out in under a second with zero re-encoding, ready for WhatsApp, phones, Discord, and browsers. If Steam records in **H.265 / HEVC**, Apex Clipper automatically converts each clip to full-resolution, full-framerate **H.264** on export (keeping original audio) so it still plays everywhere without lowering quality.
    - **Important Apex Legends audio tip:** Under **Record audio from**, choose **All system audio**. Steam's default **Game audio only** option can miss Apex Legends game sound.
    - **Why the length matters:** Steam deletes the oldest footage when the limit is full, and all your Apex sessions share that limit. Footage that Steam deleted before a scan cannot be clipped.
    - **Missing sound:** Before you start Apex, check that Apex Clipper shows **Sound OK**. If you hear three beeps during a game, close it, wait for **Sound OK** and start it again. If it stays at **No sound**, unplug your headphones from the PC (the USB plug, adapter or stick), wait 5 seconds and plug them in again. If that does not help, restart the PC. Restarting Steam or the game does not help before you see **Sound OK**.
@@ -131,7 +131,6 @@ No Python installation is required for the standalone Windows download.
     - `.clipper_state.json` — what was scanned, and when which kind of event happens in each clip (never the names of other players)
     - `starred_clips.json` — the clips you gave a star
     - `.thumbs/` — a preview picture of each clip (about 150 KB each), `durations.json` and `no_sound.json`
-    - `shared/` — H.264 copies under 16 MB created when you click **Save for WhatsApp / Discord (H.264)** (hidden from the Clips list so they do not duplicate your originals)
     - If you choose another clips folder in **Settings**, the scan history is copied there, so nothing is scanned twice. Your clips and stars stay in the old folder.
   - Optional Windows Startup entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only if you enable **Start automatically with Windows**
 

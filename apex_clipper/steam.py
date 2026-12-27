@@ -101,6 +101,8 @@ class SteamSession:
     mpd_has_dims: bool = True
     cached_size_bytes: int = -1
     audio_bytes: dict[int, int] = field(default_factory=dict)  # audio chunk number -> file size
+    video_codec: str = ""
+    video_bandwidth: int = 0
 
     @property
     def deleted_head_sec(self) -> float:
@@ -334,6 +336,72 @@ def _parse_mpd_meta(mpd_path: Path) -> tuple[int, int, float]:
     return width, height, seg_dur
 
 
+def _parse_mpd_video_stream_info(mpd_path: Path) -> tuple[str, int]:
+    """Return (codecs, bandwidth) from the first video Representation in session.mpd."""
+    codec = ""
+    bandwidth = 0
+    if not mpd_path.exists() or is_reparse_point(mpd_path):
+        return codec, bandwidth
+    try:
+        max_bytes = 2 * 1024 * 1024
+        with open(mpd_path, "rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return codec, bandwidth
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
+        if "<!doctype" in text.lower():
+            return codec, bandwidth
+        root = ET.fromstring(text)
+        adapt_sets: list[ET.Element] = []
+        for child in root:
+            tag = _local_tag(child)
+            if tag == "AdaptationSet":
+                adapt_sets.append(child)
+            elif tag == "Period":
+                for sub in child:
+                    if _local_tag(sub) == "AdaptationSet":
+                        adapt_sets.append(sub)
+        for aset in (adapt_sets if adapt_sets else [root]):
+            aset_mime = aset.attrib.get("mimeType", "").lower()
+            aset_ctype = aset.attrib.get("contentType", "").lower()
+            reps = [el for el in aset if _local_tag(el) == "Representation"]
+            is_video = (
+                "video" in aset_ctype
+                or aset_mime.startswith("video/")
+                or any(r.attrib.get("mimeType", "").lower().startswith("video/") for r in reps)
+            )
+            if not is_video:
+                continue
+            for rep in reps:
+                rmime = rep.attrib.get("mimeType", "").lower()
+                if rmime and not rmime.startswith("video/"):
+                    continue
+                if rep.attrib.get("codecs"):
+                    codec = rep.attrib["codecs"].strip()
+                if rep.attrib.get("bandwidth"):
+                    try:
+                        bw = int(rep.attrib["bandwidth"])
+                        if bw > 0:
+                            bandwidth = bw
+                    except ValueError:
+                        pass
+                break
+            break
+    except Exception:
+        pass
+    return codec, bandwidth
+
+
+def _is_hevc_video(video_codec: str, init_bytes: bytes) -> bool:
+    """Return True when the video stream is H.265/HEVC (needs H.264 transcode for broad compatibility)."""
+    low = (video_codec or "").strip().lower()
+    if low.startswith(("hev1", "hvc1", "hevc", "h265")):
+        return True
+    if low.startswith(("avc1", "avc3", "h264")):
+        return False
+    return (b"hvcC" in init_bytes or b"hev1" in init_bytes or b"hvc1" in init_bytes) and b"avcC" not in init_bytes
+
+
 def parse_session(folder: Path, session_id: str | None = None) -> SteamSession | None:
     """Parse a folder containing session.mpd and .m4s chunks (or a clip_* wrapper folder)."""
     folder = Path(folder)
@@ -396,6 +464,7 @@ def parse_session(folder: Path, session_id: str | None = None) -> SteamSession |
     a_init = a_init_path if a_init_path.exists() and a_chunks else None
 
     width, height, seg_dur, chunk_durs, has_dims = _parse_mpd_details(video_dir / "session.mpd")
+    v_codec, v_bandwidth = _parse_mpd_video_stream_info(video_dir / "session.mpd")
     sid = session_id or folder.name
     m_app = re.search(r"(?:bg|fg|clip)_(\d+)_", sid)
     app_id = m_app.group(1) if m_app else APEX_APP_ID
@@ -417,6 +486,8 @@ def parse_session(folder: Path, session_id: str | None = None) -> SteamSession |
         mpd_has_dims=has_dims,
         cached_size_bytes=total_bytes,
         audio_bytes=audio_bytes,
+        video_codec=v_codec,
+        video_bandwidth=v_bandwidth,
     )
 
 
@@ -1397,8 +1468,9 @@ def export_clip(
         with tempfile.TemporaryDirectory(prefix=".apex_tmp_", dir=str(output_path.parent)) as td:
             v_tmp = (Path(td) / "v.mp4").resolve()
             present: list[int] = []
+            init_bytes = session.video_init.read_bytes()
             with open(v_tmp, "wb") as out_v:
-                out_v.write(session.video_init.read_bytes())
+                out_v.write(init_bytes)
                 for num, ch_path in selected:
                     if cancel_event is not None and cancel_event.is_set():
                         return None
@@ -1412,6 +1484,7 @@ def export_clip(
             if len(present) < len(selected) and output_path.exists():
                 return output_path  # the clip saved earlier is more complete
 
+            needs_h264 = _is_hevc_video(session.video_codec, init_bytes)
             audio_parts = [session.audio_chunks[num] for num in present if num in session.audio_chunks]
             if session.audio_init is not None and len(audio_parts) != len(selected):
                 logger.warning("Missing audio fragments in %s; keeping available audio for %s", session.session_id, output_path.name)
@@ -1432,13 +1505,39 @@ def export_clip(
             else:
                 cmd += ["-map", "0:v:0", "-map", "0:a?"]
 
-            cmd += [
-                "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                "-f", "mp4",
-                str(part_path),
-            ]
+            if needs_h264:
+                clip_dur = max(1.0, len(present) * session.seg_duration)
+                src_kbps = int((v_tmp.stat().st_size * 8) / clip_dur / 1000)
+                if session.video_bandwidth > 0:
+                    src_kbps = max(src_kbps, int(session.video_bandwidth / 1000))
+                maxrate_kbps = max(4000, min(80000, int(round(src_kbps * 1.25))))
+                bufsize_kbps = maxrate_kbps * 2
+                cmd += [
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", "18",
+                    "-maxrate", f"{maxrate_kbps}k",
+                    "-bufsize", f"{bufsize_kbps}k",
+                    "-profile:v", "high",
+                    "-pix_fmt", "yuv420p",
+                    "-color_range", "tv",
+                    "-colorspace", "bt709",
+                    "-color_primaries", "bt709",
+                    "-color_trc", "bt709",
+                    "-c:a", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart",
+                    "-f", "mp4",
+                    str(part_path),
+                ]
+            else:
+                cmd += [
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart",
+                    "-f", "mp4",
+                    str(part_path),
+                ]
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1449,12 +1548,13 @@ def export_clip(
                 creationflags=_BACKGROUND,
             )
             _register_proc(proc)
+            timeout_sec = 600 if needs_h264 else 300
             try:
-                _out, err = proc.communicate(timeout=300)
+                _out, err = proc.communicate(timeout=timeout_sec)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 _out, err = proc.communicate()
-                raise RuntimeError("FFmpeg export timed out after 300s")
+                raise RuntimeError(f"FFmpeg export timed out after {timeout_sec}s")
             finally:
                 _unregister_proc(proc)
 
@@ -1605,122 +1705,6 @@ def probe_no_sound(mp4_path: Path) -> bool:
     """Return True if an exported clip's sound track is silence or sparse mic-only audio (normal game AAC is ~128 kb/s)."""
     m = _AUDIO_KBPS_RE.search(_ffmpeg_info(mp4_path))
     return m is not None and int(m.group(1)) < 45
-
-
-def export_share_clip(
-    src_path: Path,
-    output_path: Path,
-    *,
-    max_mb: float = 15.5,
-    cancel_event: threading.Event | None = None,
-    on_proc: Callable[[subprocess.Popen | None], None] | None = None,
-) -> Path | None:
-    """Convert any MP4 clip to a WhatsApp- and Discord-friendly H.264 MP4 under max_mb (MiB).
-
-    Does not register in _ACTIVE_PROCS so Stop Scan never aborts it; callers pass on_proc to cancel on exit.
-    """
-    if cancel_event is not None and cancel_event.is_set():
-        return None
-    raw_src = Path(src_path)
-    raw_out = Path(output_path)
-    if is_unc_or_device_path(raw_src) or is_unc_or_device_path(raw_out):
-        raise OSError("Network (UNC) or device paths are not supported.")
-    if is_reparse_point(raw_src) or not raw_src.is_file():
-        raise FileNotFoundError(f"Source clip not found or unsafe: {raw_src}")
-    if raw_out.parent.exists() and is_reparse_point(raw_out.parent):
-        raise OSError(f"Refusing to export into a symlink or junction folder: {raw_out.parent}")
-    resolved_src = raw_src.resolve()
-    if is_unc_or_device_path(resolved_src):
-        raise OSError("Network (UNC) or device paths are not supported.")
-
-    created_parent = not raw_out.parent.exists()
-    raw_out.parent.mkdir(parents=True, exist_ok=True)
-    if is_reparse_point(raw_out.parent):
-        raise OSError(f"Refusing to export into a symlink or junction folder: {raw_out.parent}")
-    if raw_out.exists() and is_reparse_point(raw_out):
-        raise OSError(f"Refusing to overwrite symlink or junction: {raw_out}")
-    resolved_out = raw_out.resolve()
-    if is_unc_or_device_path(resolved_out):
-        raise OSError("Network (UNC) or device paths are not supported.")
-
-    dur = probe_duration_sec(resolved_src)
-    if dur <= 0.0:
-        dur = 30.0
-    target_bytes = int(max_mb * 1024 * 1024 * 0.94)
-    total_kbps = int(target_bytes * 8 / max(1.0, dur) / 1000)
-    audio_kbps = 96 if total_kbps < 1800 else 128
-    video_kbps = max(250, min(6000, total_kbps - audio_kbps))
-    max_w, max_h = (1920, 1080) if video_kbps >= 2800 else (1280, 720)
-    vf = f"scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
-
-    cmd = [
-        imageio_ffmpeg.get_ffmpeg_exe(),
-        "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-        "-protocol_whitelist", "file",
-        "-i", str(resolved_src),
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", vf,
-    ]
-    if video_kbps < 1800:
-        cmd += ["-r", "30"]
-    cmd += [
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-profile:v", "high",
-        "-level:v", "4.1",
-        "-b:v", f"{video_kbps}k",
-        "-maxrate", f"{int(video_kbps * 1.15)}k",
-        "-bufsize", f"{int(video_kbps * 2)}k",
-        "-color_range", "tv",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-        "-c:a", "aac",
-        "-ac", "2",
-        "-ar", "48000",
-        "-b:a", f"{audio_kbps}k",
-        "-movflags", "+faststart",
-        "-f", "mp4",
-    ]
-    part_path = resolved_out.with_name(f".{resolved_out.stem}.{os.getpid()}.{threading.get_ident()}.part")
-    cmd.append(str(part_path))
-
-    proc: subprocess.Popen | None = None
-    try:
-        if cancel_event is not None and cancel_event.is_set():
-            return None
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=_BACKGROUND,
-        )
-        if on_proc is not None:
-            on_proc(proc)
-        try:
-            _out, err = proc.communicate(timeout=300)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            _out, err = proc.communicate()
-            raise RuntimeError("FFmpeg share conversion timed out after 300s")
-        if cancel_event is not None and cancel_event.is_set():
-            return None
-        if proc.returncode != 0 or not part_path.exists() or part_path.stat().st_size == 0:
-            raise RuntimeError(f"FFmpeg share conversion failed (rc={proc.returncode}): {(err or '').strip()[:300]}")
-        os.replace(part_path, resolved_out)
-    finally:
-        if on_proc is not None:
-            on_proc(None)
-        part_path.unlink(missing_ok=True)
-        if created_parent and not resolved_out.exists():
-            try:
-                resolved_out.parent.rmdir()
-            except OSError:
-                pass
-    return resolved_out
 
 
 def extract_thumbnail(mp4_path: Path, thumb_path: Path, seek_sec: float = 15.0) -> Path | None:
